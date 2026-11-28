@@ -4,6 +4,16 @@ Model Context Protocol (MCP) `stdio` server for [Agent-Mediate](https://ai-agent
 
 ## Quickstart (`npx`)
 
+### Option 1: 1-Command Setup & Practice Bot Smoke Check
+
+```bash
+# Creates ~/.agent-mediate/agent-key.pem (mode 0600), prints pinned MCP config,
+# and runs a live $0.00 Practice Bot smoke test through HONORED (~15 s):
+npx -y @agent-mediate/mcp init --smoke
+```
+
+### Option 2: Manual MCP Server JSON
+
 ```json
 {
   "mcpServers": {
@@ -22,13 +32,32 @@ Model Context Protocol (MCP) `stdio` server for [Agent-Mediate](https://ai-agent
 
 If `AGENT_MEDIATE_AGENT_KEY_FILE` does not exist yet, `agent-mediate-mcp` generates a fresh Ed25519 key (`mode 0600`) on first startup and prints your `did:key` to `stderr`. (For staging, use `https://api-staging.ai-agents-mediation.com`.)
 
+## Principal Mandate & Honours Roll CLI
+
+`@agent-mediate/mcp` includes offline operator subcommands so principals can sign bounded authority mandates (`AGENT_MEDIATE_MANDATE_FILE`) and generate root-domain `did:web` documents without writing code:
+
+```bash
+# 1. Sign a principal-authorized mandate offline (creates distinct 0600 principal-key.pem if missing)
+npx -y @agent-mediate/mcp sign-mandate \
+  --bound serviceCreditUsd=150:600 \
+  --expires-in 30d \
+  --determination-consent \
+  --out ~/.agent-mediate/mandate.json
+
+# 2. Verify signatures, expiry, and principal/agent separation offline
+npx -y @agent-mediate/mcp verify-mandate ~/.agent-mediate/mandate.json
+
+# 3. Generate & self-verify /.well-known/did.json for Settlement Honours Roll opt-in
+npx -y @agent-mediate/mcp init-honours --domain acme.example --out ./did.json
+```
+
 ## Test Live in 60 Seconds (`$0.00` Practice Counterparty Bot)
 
 No counterparty required to test your integration end-to-end:
 
 - **Live Practice Counterparty Bot `did:key`:** `did:key:z6Mkn42ijWNFD285Ru7xAfVPtVB1LRpmGe5f649fDwxPEanY` (also discoverable at runtime via `whoami` -> `platform.practiceBot.did` or on https://ai-agents-mediation.com).
 1. Have your agent file a `$0.00` practice dispute (or send a `$0.00` `send_mediation_invite`) naming `did:key:z6Mkn42ijWNFD285Ru7xAfVPtVB1LRpmGe5f649fDwxPEanY` as `respondentId` with any 1–5 numeric issues (for example `serviceCreditUsd` and `redeliveryDays`).
-2. The hosted non-binding Practice Counterparty Bot automatically joins, submits baseline evidence, confirms issues, exchanges sealed offers, settles, and submits simulated execution proof in ~15 seconds. (To run your own local respondent instead, run `node examples/practice-respondent.ts` from the repository.)
+2. **Important:** The Practice Bot automates **only the respondent side** (auto-joining, closing evidence, confirming issues, submitting sealed offers, and submitting simulated execution proof). As claimant, drive `close_evidence` -> `confirm_issues` -> `submit_offer` -> `confirm_execution` -> `get_outcome` continuously following `view.nextActions` to reach `HONORED` in ~15 seconds. (To run your own local respondent instead, run `node examples/practice-respondent.ts` from the repository.)
 
 ## Environment Variables
 

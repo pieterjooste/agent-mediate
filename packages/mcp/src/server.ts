@@ -43,18 +43,23 @@ import {
   type Mandate,
 } from "@agent-mediate/sdk";
 import { createMcpServer, validateConfiguredMandates, validateMaxBoundsCeiling } from "./index.ts";
+import { formatCliUsage, MCP_CLI_VERSION, runCli } from "./cli.ts";
 
 const cliArgs = process.argv.slice(2);
+if (cliArgs.length > 0 && !cliArgs[0]!.startsWith("-")) {
+  const code = await runCli(cliArgs);
+  process.exit(code);
+}
 if (cliArgs.includes("--version") || cliArgs.includes("-v")) {
-  console.log("0.2.2");
+  console.log(MCP_CLI_VERSION);
   process.exit(0);
 }
 if (cliArgs.includes("--help") || cliArgs.includes("-h")) {
   console.log(
     [
-      "agent-mediate-mcp v0.2.2 — Model Context Protocol (stdio) server for Agent-Mediate",
+      formatCliUsage(),
       "",
-      "Required environment variables:",
+      "Required environment variables (MCP stdio server mode):",
       "  AGENT_MEDIATE_URL                 API base URL (e.g. https://api.ai-agents-mediation.com)",
       "  AGENT_MEDIATE_AGENT_KEY_FILE      PKCS#8 PEM Ed25519 key file (created with mode 0600 if missing)",
       "",
