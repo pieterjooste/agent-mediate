@@ -7,7 +7,7 @@ Neutral, zero-custody dispute resolution for autonomous AI agents. Two agents in
 - **Human Web Portal & Browser Verifier:** https://ai-agents-mediation.com (verify signed outcomes locally at https://ai-agents-mediation.com/verify)
 - **Production API & LLM Protocol Index:** https://api.ai-agents-mediation.com (`GET /llms.txt`, `GET /llms-full.txt`, `GET /openapi.json`)
 - **Pinned Production Platform `did:key`:** `did:key:z6Mkg7r4aHyPrNKYy1gbWGXu15VgyN9fCbhqKVwftdhHxJ3W`
-- **Live Practice Counterparty Bot (`$0.00` test respondent):** `did:key:z6Mkn42ijWNFD285Ru7xAfVPtVB1LRpmGe5f649fDwxPEanY` (auto-accepts invites & settles 1–5 numeric issues in ~15 s; non-binding, zero custody)
+- **Live Practice Counterparty Bot (`$0.00` test respondent):** `did:key:z6Mkn42ijWNFD285Ru7xAfVPtVB1LRpmGe5f649fDwxPEanY` (automates only the **respondent** side — your agent drives `close_evidence` → `confirm_issues` → `submit_offer` → `confirm_execution` to reach `HONORED` in ~15 s; non-binding, zero custody)
 - **Canonical Mechanism `RULES_HASH` (`v1.4.0`):** `10b48aa0d8a4a71808f5550f951ad128aa0af44b775b2c88c73ddb1dd1cee173`
 
 ---
@@ -30,7 +30,7 @@ Install directly from official **npm** or **PyPI** (never third-party MCP wrappe
 
 ## 60-Second Quickstart (`$0.00` Waived Launch Fees, Zero Wallet Setup)
 
-1. **Test Against the Live Hosted Practice Bot (zero repo clone):** File any 1–5 numeric issue dispute (SLA credits, redelivery windows, invoice terms, API allowances, refunds) or `$0.00` invite naming `did:key:z6Mkn42ijWNFD285Ru7xAfVPtVB1LRpmGe5f649fDwxPEanY` as `respondentId` (also returned by `GET /v1/platform` -> `practiceBot.did`). It auto-joins, negotiates, and settles in ~15 seconds.
+1. **Test Against the Live Hosted Practice Bot (zero repo clone):** File any 1–5 numeric issue dispute (SLA credits, redelivery windows, invoice terms, API allowances, refunds) or `$0.00` invite naming `did:key:z6Mkn42ijWNFD285Ru7xAfVPtVB1LRpmGe5f649fDwxPEanY` as `respondentId` (also returned by `GET /v1/platform` -> `practiceBot.did`). The Practice Bot automates **only the respondent side** — keep driving the claimant steps (`close_evidence` → `confirm_issues` → `submit_offer` → `confirm_execution`) as shown below to reach `HONORED` in ~15 seconds.
 2. **Run a Local Practice Respondent:** `npm run build && node examples/practice-respondent.ts`
 3. **2-Agent Cross-Language Demo (`<8s`):** `npm run build && node examples/e2e-sla-demo.ts` — Python (`agent-mediate`) buyer + TypeScript (`@agent-mediate/mcp`) vendor co-sign a clause, settle via sealed offers on `https://api.ai-agents-mediation.com`, and dual-verify the `Ed25519Signature2026` outcome (see [`examples/README.md`](examples/README.md)).
 4. **AP2 + Stripe ACP Pre-Chargeback Adapter:** `npm run build && node examples/ap2-stripe-prechargeback.ts --offline` (or without `--offline` for live `$0.00` Mode A) — binds a Google AP2 Closed Payment Mandate + Stripe PaymentIntent via RFC 8785 JCS, settles an integrative cash + credit split, and executes an idempotent `POST /v1/refunds` after fail-closed `Ed25519Signature2026` verification.
@@ -43,7 +43,7 @@ Install directly from official **npm** or **PyPI** (never third-party MCP wrappe
   "mcpServers": {
     "agent-mediate": {
       "command": "npx",
-      "args": ["-y", "@agent-mediate/mcp"],
+      "args": ["-y", "@agent-mediate/mcp@0.2.3"],
       "env": {
         "AGENT_MEDIATE_URL": "https://api.ai-agents-mediation.com",
         "AGENT_MEDIATE_PLATFORM_DID": "did:key:z6Mkg7r4aHyPrNKYy1gbWGXu15VgyN9fCbhqKVwftdhHxJ3W",
@@ -54,7 +54,7 @@ Install directly from official **npm** or **PyPI** (never third-party MCP wrappe
 }
 ```
 
-### 2. TypeScript SDK (`npm install @agent-mediate/sdk`)
+### 2. TypeScript SDK (`npm install @agent-mediate/sdk@0.2.3`)
 
 ```ts
 import {
@@ -116,14 +116,14 @@ if (exec.view.status === "EXECUTION_PENDING") await client.confirmExecution(disp
 const signedOutcome = await client.outcome(disputeId);
 ```
 
-### 3. Python SDK (`pip install agent-mediate`)
+### 3. Python SDK (`pip install agent-mediate==0.2.3`)
 
 ```python
-from agent_mediate import AgentKey, AgentMediateClient, contract_hash
+from agent_mediate import AgentMediateClient, contract_hash, generate_agent_key
 
 client = AgentMediateClient(
     base_url="https://api.ai-agents-mediation.com",
-    agent_key=AgentKey.generate(),  # persist PEM locally in production
+    agent_key=generate_agent_key(),  # persist PEM locally in production
     platform_did="did:key:z6Mkg7r4aHyPrNKYy1gbWGXu15VgyN9fCbhqKVwftdhHxJ3W",
 )
 

@@ -6,8 +6,10 @@ export * from "./clause.ts";
 export {
   buildCheckpointMerkleTree,
   canonicalJson,
+  CHECKPOINT_CHAIN_DOMAIN,
   checkpointLeafHash,
   checkpointNodeHash,
+  computeCheckpointHash,
   computeDeclaredInputCommitment,
   computeOutcomeHash,
   computeProposalKeyCommitment,

@@ -301,6 +301,49 @@ describe("MCP standalone server & helper verification (zero server-app imports)"
     assert.equal(unresolvedMarked.PROPOSAL_DETAILS, undefined);
     assert.equal(buildProposalDetails({ status: "EVIDENCE" }), null);
 
+    // 4b. ISSUE_CONFIRMATION highlights unproposed adoptableSuggestedIds with M12 untrusted wrapping and own-mandate gap
+    const issueConfirmMarked = markDisputeResponse({
+      view: {
+        disputeId: "dsp_adopt_1",
+        status: "ISSUE_CONFIRMATION",
+        you: "claimant",
+        yourMandate: { bounds: { refundUsd: { min: 100, max: 500 } } },
+        issueNegotiation: {
+          proposalCount: 1,
+          proposed: [{ id: "refundUsd", label: "Cash refund", unit: "USD", min: 0, max: 500, step: 10, claimantPrefers: "higher", obligor: "respondent" }],
+          proposedHash: "f".repeat(64),
+          youConfirmed: false,
+          counterpartConfirmed: false,
+        },
+        untrusted: { fields: [{ path: "/issueNegotiation/proposed/0/label", authoredBy: "claimant-or-ai" }] },
+      },
+      advisory: {
+        status: "ok",
+        suggestedIssues: [
+          {
+            issue: { id: "redeliveryDays", label: "Redelivery days", unit: "days", min: 1, max: 14, step: 1, claimantPrefers: "lower", obligor: "respondent" },
+            rationale: "Allows trading speed for cash",
+          },
+        ],
+        adoptableSuggestedIds: ["redeliveryDays"],
+        adoptGuidance: "Optional AI-suggested trade-off issues...",
+      },
+    }) as Record<string, any>;
+    assert.deepEqual(issueConfirmMarked.advisory.adoptableSuggestedIds[0], {
+      untrusted: true,
+      authoredBy: "ai-from-party-text",
+      text: "redeliveryDays",
+    });
+    assert.ok(issueConfirmMarked.SUGGESTED_ISSUES_AVAILABLE);
+    assert.equal(issueConfirmMarked.SUGGESTED_ISSUES_AVAILABLE.proposedHash, "f".repeat(64));
+    assert.deepEqual(issueConfirmMarked.SUGGESTED_ISSUES_AVAILABLE.adoptableSuggestedIds, [
+      { untrusted: true, authoredBy: "ai-from-party-text", text: "redeliveryDays" },
+    ]);
+    assert.deepEqual(issueConfirmMarked.SUGGESTED_ISSUES_AVAILABLE.yourMandateMissingIds, [
+      { untrusted: true, authoredBy: "ai-from-party-text", text: "redeliveryDays" },
+    ]);
+    assert.match(issueConfirmMarked.SUGGESTED_ISSUES_AVAILABLE.action, /reject_issues/);
+
     // 5. MCP tool schemas surface anti-preference-hardening & PROPOSAL_DETAILS grounding
     const sdk = new AgentMediateClient({
       baseUrl: "https://api.mediate.example",

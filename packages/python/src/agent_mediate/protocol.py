@@ -44,6 +44,7 @@ PROPOSAL_KEY_COMMIT_DOMAIN = "agent-mediate/proposal-key-commit/v1\n"
 DECLARED_INPUT_COMMIT_DOMAIN = "agent-mediate/declared-input-commit/v1\n"
 CHECKPOINT_LEAF_DOMAIN = "agent-mediate/checkpoint-leaf/v1\n"
 CHECKPOINT_NODE_DOMAIN = "agent-mediate/checkpoint-node/v1\n"
+CHECKPOINT_CHAIN_DOMAIN = "agent-mediate/checkpoint-chain/v1\n"
 EMPTY_MERKLE_ROOT = sha256_hex("agent-mediate/checkpoint-empty/v1\n")
 BASE_ANCHOR_MAGIC = "414d4350"
 
@@ -2013,6 +2014,11 @@ def compute_outcome_hash(outcome: Mapping[str, Any], status: str) -> str:
 
 def checkpoint_node_hash(left: str, right: str) -> str:
     return sha256_hex(f"{CHECKPOINT_NODE_DOMAIN}{left}\n{right}")
+
+
+def compute_checkpoint_hash(checkpoint_document: Mapping[str, Any]) -> str:
+    """Compute the deterministic chain hash of `signedCheckpoint['document']`."""
+    return sha256_hex(CHECKPOINT_CHAIN_DOMAIN + canonical_json(checkpoint_document))
 
 
 def _expected_merkle_sides(total_leaves: int, leaf_index: int) -> List[str]:

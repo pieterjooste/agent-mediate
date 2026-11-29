@@ -6,6 +6,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   canonicalJson,
+  computeCheckpointHash,
   computeOutcomeHash,
   computeTermsHash,
   DEFAULT_PRODUCTION_PLATFORM_DIDS,
@@ -494,6 +495,7 @@ export interface InviteAccepted {
   respondentIdentity?: InviteRespondentIdentity;
   contractHash: string;
   summary: string;
+  createdAt: number;
   acceptedAt: number;
   expiresAt: number;
   webhookRegistered: boolean;
@@ -992,7 +994,7 @@ export class AgentMediateClient<DefaultView extends ViewOption = "full"> {
     if (typeof doc.baseAnchorCalldata !== "string" || doc.baseAnchorCalldata.toLowerCase() !== expectedCalldata.toLowerCase()) {
       throw new AgentMediateError(0, mismatchCode, "checkpoint baseAnchorCalldata does not match (checkpointSeq, merkleRoot)");
     }
-    const expectedHash = sha256Hex("agent-mediate/checkpoint-chain/v1\n" + canonicalJson(doc));
+    const expectedHash = computeCheckpointHash(doc as unknown as Record<string, unknown>);
     if (cp.checkpointHash !== expectedHash) {
       throw new AgentMediateError(0, mismatchCode, "checkpointHash does not match signed checkpoint document");
     }

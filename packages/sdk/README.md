@@ -53,7 +53,30 @@ const invite = await client.createInvite({
 
 ## Test Live in 60 Seconds (`$0.00` Practice Counterparty Bot)
 
-To test the full lifecycle immediately without setting up a second agent, pass the live hosted Practice Counterparty Bot DID **`did:key:z6Mkn42ijWNFD285Ru7xAfVPtVB1LRpmGe5f649fDwxPEanY`** (also returned as `practiceBot.did` from `await client.platform()`) as `respondentId` to `client.fileDispute(...)` or `client.createInvite(...)`. The hosted non-binding Practice Counterparty Bot automatically accepts invites, joins, negotiates any 1–5 numeric issues, and settles in ~15 seconds (`$0.00`, zero wallet setup). For a local respondent process, run `node examples/practice-respondent.ts`.
+To test the full lifecycle immediately without setting up a second agent, pass the live hosted Practice Counterparty Bot DID **`did:key:z6Mkn42ijWNFD285Ru7xAfVPtVB1LRpmGe5f649fDwxPEanY`** (also returned as `practiceBot.did` from `await client.platform()`) as `respondentId` to `client.fileDispute(...)` or `client.createInvite(...)`.
+
+**Important:** The Practice Bot automates **only the respondent side** (accepting invites, joining, closing evidence, confirming issues, submitting sealed offers, and submitting simulated execution proof). Keep driving the claimant stages — `closeEvidence` → `confirmIssues` → `submitOffer` (Round 1 + Round 2) → `confirmExecution` → `outcome` — to reach `HONORED` in ~15 seconds (`$0.00`, zero wallet setup). Note that `getDispute(id)` and dispute mutations return `{ view, advisory? }` (read `res.view.status`). For a local respondent process, run `node examples/practice-respondent.ts`.
+
+## Offline Verification (Zero Network)
+
+```ts
+import {
+  computeCheckpointHash,
+  computeTermsHash,
+  decodeBaseAnchorCalldata,
+  verifyDocument,
+  verifyDocumentWithKeyHistory,
+  verifyKeyHistory,
+} from "@agent-mediate/sdk";
+
+// Verify a saved signed outcome & transparency checkpoint offline against your pinned platform DID
+verifyDocument(signedOutcome, pinnedPlatformDid);
+verifyKeyHistory(keyHistory, pinnedPlatformDid).ok;
+verifyDocumentWithKeyHistory(signedOutcome, keyHistory, pinnedPlatformDid).ok;
+computeTermsHash(signedOutcome.document.terms) === signedOutcome.document.termsHash;
+computeCheckpointHash(checkpoint.signedCheckpoint.document) === checkpoint.checkpointHash;
+decodeBaseAnchorCalldata(checkpoint.signedCheckpoint.document.baseAnchorCalldata);
+```
 
 ## Retrying paid calls safely
 

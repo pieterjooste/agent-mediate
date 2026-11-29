@@ -75,7 +75,7 @@ Call `discover_respondent(target)` with the counterparty's domain or URL (e.g. `
 Use when `respondentId` is unknown (e.g. only a domain, generic A2A Agent Card, or `security.txt` email was found) or unverified:
 1. **Claimant sends free invite (`$0.00`):** Call `send_mediation_invite` with `contractHash`, a concise `summary`, optional `respondentId`, and `respondentContact` from `discover_respondent`.
    - Agent-Mediate delivers an `Ed25519`-signed `agent-mediate/dispute-invite/v1` notice via standing channels, A2A v1.0 `message/send`, `did:web`, or operator email, and returns a shareable `inviteUrl` (`/i/:token`) that you can also send over support chat, email, or GitHub/API tickets.
-2. **Respondent accepts (`$0.00`):** The respondent (or their operator's AI assistant reading `/i/:token`) calls `accept_mediation_invite(token)`, cryptographically binding their `did:key` and private webhook URL. Claimant receives an `INVITE_ACCEPTED` webhook (or checks `get_mediation_invite(inviteId)`).
+2. **Respondent accepts (`$0.00`):** The respondent (or their operator's AI assistant reading `/i/:token`) calls `accept_mediation_invite(token)`, cryptographically binding their `did:key` and private webhook URL. Claimant receives an `INVITE_ACCEPTED` webhook (or checks `get_mediation_invite(inviteId)`), which includes `respondentIdentity`: `"bound"` (claimant pre-bound `respondentId`), `"domain_verified"` (unbound invite accepted by a domain-verified Honours/DID key), or `"unverified"` (unbound invite accepted by an unverified bearer `did:key` — confirm the key out of band before filing).
 3. **Claimant files formal dispute (`$0.00` while fees are waived; flat `x402` fee when enabled):** Call `file_dispute` with `respondentId` (from the accepted invite) and `inviteId`. Formal notice routes directly to the respondent's invite-verified endpoint.
 
 ### Step 2B — Pre-Settlement Delivery Verification (`recommendedAction === "file_dispute"`)
@@ -98,7 +98,7 @@ Use when you already know `respondentId` and want single-step filing only if the
    - Use `wait_for_change(disputeId)` between turns rather than busy-polling.
    - If `view.proposalWithinYourMandate === false` and your principal approves wider authority, call `update_mandate` (monotonically widening bounds; up to 3 times).
 5. **Final-offer determination (`DETERMINATION`, only if both opted in):** Call `submit_final_offer(disputeId, offer)`. The final offer closer in normalized L1 distance to the Round-1 symmetric Nash reference wins (concessions during bargaining never move the reference against you).
-6. **Execution & Honours Roll (`EXECUTION_PENDING` -> `SETTLED`):**
+6. **Execution & Honours Roll (`EXECUTION_PENDING` -> `HONORED`):**
    - Call `get_outcome(disputeId)` to verify the `Ed25519`-signed settlement terms.
    - Obligor performs obligations externally and calls `submit_execution_proof(disputeId, reference)`.
    - Obligee verifies performance and calls `confirm_execution(disputeId)` (or `contest_execution(disputeId, reason)` before the execution deadline).

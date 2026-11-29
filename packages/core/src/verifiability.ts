@@ -321,9 +321,15 @@ export function verifyProposalOpening(opening: ProposalAuditOpening): VerifiedPr
 
 export const CHECKPOINT_LEAF_DOMAIN = "agent-mediate/checkpoint-leaf/v1\n";
 export const CHECKPOINT_NODE_DOMAIN = "agent-mediate/checkpoint-node/v1\n";
+export const CHECKPOINT_CHAIN_DOMAIN = "agent-mediate/checkpoint-chain/v1\n";
 export const EMPTY_MERKLE_ROOT: string = sha256Hex("agent-mediate/checkpoint-empty/v1\n");
 /** 4-byte ASCII magic `"AMCP"` (`0x414d4350`) for Base L2 calldata anchoring. */
 export const BASE_ANCHOR_MAGIC = "414d4350";
+
+/** Deterministic chain hash for a signed transparency checkpoint document (`signedCheckpoint.document`). */
+export function computeCheckpointHash(checkpointDocument: Record<string, unknown>): string {
+  return sha256Hex(CHECKPOINT_CHAIN_DOMAIN + canonicalJson(checkpointDocument));
+}
 
 export interface CheckpointLeafInput {
   disputeId: string;

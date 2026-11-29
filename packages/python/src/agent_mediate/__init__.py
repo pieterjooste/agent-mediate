@@ -1,7 +1,7 @@
 """
 Agent-Mediate Python SDK (`agent-mediate`).
 """
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 
 from .client import (
     BASE_MAINNET,
@@ -51,6 +51,7 @@ from .jcs import (
 from .protocol import (
     BASE_ANCHOR_MAGIC,
     BODY_REQUIRED_DISPUTE_ACTIONS,
+    CHECKPOINT_CHAIN_DOMAIN,
     CLAUSE_TYPE,
     DEFAULT_KEY_HISTORY_TTL_MS,
     DISPUTE_INVITE_TYPE,
@@ -72,6 +73,7 @@ from .protocol import (
     checkpoint_leaf_hash,
     checkpoint_node_hash,
     clause_signing_payload,
+    compute_checkpoint_hash,
     compute_declared_input_commitment,
     compute_outcome_hash,
     compute_proposal_key_commitment,
@@ -120,6 +122,7 @@ __all__ = [
     "BASE_MAINNET",
     "BASE_SEPOLIA",
     "BODY_REQUIRED_DISPUTE_ACTIONS",
+    "CHECKPOINT_CHAIN_DOMAIN",
     "CLAUSE_TYPE",
     "DEFAULT_KEY_HISTORY_TTL_MS",
     "DEFAULT_PRODUCTION_PLATFORM_DIDS",
@@ -158,6 +161,7 @@ __all__ = [
     "checkpoint_leaf_hash",
     "checkpoint_node_hash",
     "clause_signing_payload",
+    "compute_checkpoint_hash",
     "compute_declared_input_commitment",
     "compute_outcome_hash",
     "compute_proposal_key_commitment",

@@ -42,7 +42,7 @@ import {
 } from "@agent-mediate/sdk";
 import { validateConfiguredMandates, validateMaxBoundsCeiling } from "./index.ts";
 
-export const MCP_CLI_VERSION = "0.2.2";
+export const MCP_CLI_VERSION = "0.2.3";
 export const CLI_SUBCOMMANDS: ReadonlySet<string> = new Set([
   "init",
   "sign-mandate",
@@ -258,7 +258,7 @@ export function buildMcpConfigSnippet(opts: {
     mcpServers: {
       "agent-mediate": {
         command: "npx",
-        args: ["-y", "@agent-mediate/mcp"],
+        args: ["-y", `@agent-mediate/mcp@${MCP_CLI_VERSION}`],
         env,
       },
     },
@@ -269,7 +269,7 @@ function formatClaudeCodeAddCommand(env: Record<string, string>): string {
   const envFlags = Object.entries(env)
     .map(([k, v]) => `-e ${k}=${JSON.stringify(v)}`)
     .join(" ");
-  return `claude mcp add agent-mediate ${envFlags} -- npx -y @agent-mediate/mcp`;
+  return `claude mcp add agent-mediate ${envFlags} -- npx -y @agent-mediate/mcp@${MCP_CLI_VERSION}`;
 }
 
 function validateHonoursDomain(raw: string): string {
@@ -633,7 +633,7 @@ async function handleInit(args: string[], io: Required<Pick<CliIo, "stdout" | "s
     `  ${claudeCodeCommand}`,
     "",
     "Next (recommended for autonomous bargaining): sign a principal-bounded mandate:",
-    `  npx -y @agent-mediate/mcp sign-mandate --agent-did ${key.did} --bound serviceCreditUsd=150:600 --out ${join(baseDir, "mandate.json")}`,
+    `  npx -y @agent-mediate/mcp@${MCP_CLI_VERSION} sign-mandate --agent-did ${key.did} --bound serviceCreditUsd=150:600 --out ${join(baseDir, "mandate.json")}`,
   ];
   if (smokeResult) {
     lines.push(

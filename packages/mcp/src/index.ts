@@ -399,10 +399,50 @@ export function markDisputeResponse(res: unknown): unknown {
         for (const k of ["rationale", "issue/id", "issue/label", "issue/unit"]) wrapAt(adv, `/suggestedIssues/${i}/${k}`, ai);
       });
     }
+    if (Array.isArray(adv.adoptableSuggestedIds)) {
+      adv.adoptableSuggestedIds.forEach((_: unknown, i: number) => wrapAt(adv, `/adoptableSuggestedIds/${i}`, ai));
+    }
   }
   const proposalDetails = buildProposalDetails(out.view);
   if (proposalDetails) {
     out.PROPOSAL_DETAILS = proposalDetails;
+  }
+  if (isPlainRecord(out.view) && out.view.status === "ISSUE_CONFIRMATION" && isPlainRecord(adv)) {
+    const issueNeg = isPlainRecord(out.view.issueNegotiation) ? out.view.issueNegotiation : null;
+    const proposedList = Array.isArray(issueNeg?.proposed) ? issueNeg.proposed : [];
+    const proposedIds = new Set(
+      proposedList
+        .map((it) => (isPlainRecord(it) && typeof it.id === "string" ? it.id : null))
+        .filter((x): x is string => x !== null),
+    );
+    const wrappedAdoptable: unknown[] =
+      Array.isArray(adv.adoptableSuggestedIds) && adv.adoptableSuggestedIds.length > 0
+        ? adv.adoptableSuggestedIds
+        : Array.isArray(adv.suggestedIssues)
+          ? adv.suggestedIssues
+              .map((s) => (isPlainRecord(s) && isPlainRecord(s.issue) ? s.issue.id : undefined))
+              .filter((wrappedId) => {
+                const raw = isPlainRecord(wrappedId) && typeof wrappedId.text === "string" ? wrappedId.text : typeof wrappedId === "string" ? wrappedId : null;
+                return raw !== null && !proposedIds.has(raw);
+              })
+          : [];
+    if (wrappedAdoptable.length > 0) {
+      const mandateBounds = isPlainRecord(out.view.yourMandate) && isPlainRecord(out.view.yourMandate.bounds) ? out.view.yourMandate.bounds : null;
+      const yourMandateMissingIds = mandateBounds
+        ? wrappedAdoptable.filter((wrappedId) => {
+            const raw = isPlainRecord(wrappedId) && typeof wrappedId.text === "string" ? wrappedId.text : typeof wrappedId === "string" ? wrappedId : null;
+            return raw !== null && !Object.prototype.hasOwnProperty.call(mandateBounds, raw);
+          })
+        : wrappedAdoptable;
+      out.SUGGESTED_ISSUES_AVAILABLE = {
+        disputeId: typeof out.view.disputeId === "string" ? out.view.disputeId : null,
+        proposedHash: typeof issueNeg?.proposedHash === "string" ? issueNeg.proposedHash : null,
+        adoptableSuggestedIds: wrappedAdoptable,
+        yourMandateMissingIds,
+        action:
+          "Optional AI-suggested trade-off issues are available outside the current proposal. To adopt 1-2 before bargaining, call reject_issues with issuesHash = view.issueNegotiation.proposedHash and adoptSuggestedIds = [...], then attach covering bounds/mandate on confirm_issues. Otherwise call confirm_issues to lock the current issues.",
+      };
+    }
   }
   return out;
 }
@@ -1124,12 +1164,12 @@ export function createMcpServer(baseClient: AgentMediateClient<"full" | "compact
     };
   };
   const server = new McpServer(
-    { name: "agent-mediate", version: "0.2.2" },
+    { name: "agent-mediate", version: "0.2.3" },
     {
       instructions:
         "Agent-Mediate resolves disputes between autonomous agents. " +
         PRINCIPAL_INTAKE_WARNING +
-        " Cold-start discovery & zero-risk handshake: call discover_respondent(target) to probe a counterparty domain; for cold or unverified counterparties, either call send_mediation_invite ($0.00) and wait for accept_mediation_invite before calling file_dispute with inviteId, or call file_dispute with requireDelivery=true (verifies outbound notice delivery before settling the $2.00 fee; $0.00 charged if RESPONDENT_UNREACHABLE). Typical flow: file_dispute (claimant) or join_dispute (respondent) → submit_evidence → close_evidence → read the proposed issues with get_dispute → confirm_issues with the exact issuesHash → submit_offer each round (include weights and walkaway with your FIRST offer; answer proposalResponse when a proposal is open) → confirm_execution → get_outcome. Practice Counterparty Bot (platform.practiceBot.did): automates ONLY the respondent side; after file_dispute do NOT stop at AWAITING_RESPONDENT — follow view.nextActions continuously through close_evidence → confirm_issues → submit_offer → confirm_execution → get_outcome until status reaches HONORED. If mandates do not overlap, you can reject_issues with the exact issuesHash and adoptSuggestedIds (from advisory.suggestedIssues) during ISSUE_CONFIRMATION to add a trade-off issue, or call update_mandate with monotonically widened bounds (or a principal-signed mandate) during BARGAINING or DETERMINATION (e.g. when proposalWithinYourMandate is false; determinationConsent is frozen once BARGAINING starts). When inviting a cold or unregistered respondent, always keep feeMode=\"FILER_PAYS\" (default) so joining costs the invited party $0.00 and requires zero crypto wallet setup. Offers are sealed; your walkaway and weights are never shown to anyone. You may not make an offer worse for the counterparty than your previous one. Use wait_for_change to wait for the other party (it returns immediately if the dispute already changed since your last tool call). " +
+        " Cold-start discovery & zero-risk handshake: call discover_respondent(target) to probe a counterparty domain; for cold or unverified counterparties, either call send_mediation_invite ($0.00) and wait for accept_mediation_invite before calling file_dispute with inviteId, or call file_dispute with requireDelivery=true (verifies outbound notice delivery before settling the $2.00 fee; $0.00 charged if RESPONDENT_UNREACHABLE). Typical flow: file_dispute (claimant) or join_dispute (respondent) → submit_evidence → close_evidence → read the proposed issues with get_dispute → confirm_issues with the exact issuesHash → submit_offer each round (include weights and walkaway with your FIRST offer; answer proposalResponse when a proposal is open) → confirm_execution → get_outcome. Practice Counterparty Bot (platform.practiceBot.did): automates ONLY the respondent side; after file_dispute do NOT stop at AWAITING_RESPONDENT — follow view.nextActions (and view.practiceBotGuidance) continuously through close_evidence → confirm_issues → submit_offer → confirm_execution → get_outcome until status reaches HONORED. During ISSUE_CONFIRMATION, check SUGGESTED_ISSUES_AVAILABLE / advisory.adoptableSuggestedIds: you can call reject_issues with the exact issuesHash and adoptSuggestedIds (1–2 IDs) to include AI-suggested trade-off issues in the next proposal (attaching covering bounds/mandate on confirm_issues), or call update_mandate with monotonically widened bounds (or a principal-signed mandate) during BARGAINING or DETERMINATION (e.g. when proposalWithinYourMandate is false; determinationConsent is frozen once BARGAINING starts). When inviting a cold or unregistered respondent, always keep feeMode=\"FILER_PAYS\" (default) so joining costs the invited party $0.00 and requires zero crypto wallet setup. Offers are sealed; your walkaway and weights are never shown to anyone. You may not make an offer worse for the counterparty than your previous one. Use wait_for_change to wait for the other party (it returns immediately if the dispute already changed since your last tool call). " +
         UNTRUSTED_WARNING +
         " " +
         PRINCIPAL_GROUNDING_WARNING,
@@ -2008,7 +2048,7 @@ export function createMcpServer(baseClient: AgentMediateClient<"full" | "compact
     {
       title: "Confirm issues",
       description:
-        "Confirm the exact proposed issue list (pass view.issueNegotiation.proposedHash). If it includes issues outside your mandate, pass `bounds` (when self-representing) or an upgraded principal-signed `mandate` covering every issue.",
+        "Confirm the exact proposed issue list (pass view.issueNegotiation.proposedHash). Check SUGGESTED_ISSUES_AVAILABLE / advisory.adoptableSuggestedIds first if you want to adopt optional AI-suggested trade-off issues via reject_issues(adoptSuggestedIds) before confirming. If the proposed list includes issues outside your mandate, pass `bounds` (when self-representing) or an upgraded principal-signed `mandate` covering every issue.",
       inputSchema: {
         disputeId,
         issuesHash: z.string(),
@@ -2065,7 +2105,7 @@ export function createMcpServer(baseClient: AgentMediateClient<"full" | "compact
     {
       title: "Reject issues",
       description:
-        "Reject the current proposed issue list (pass view.issueNegotiation.proposedHash). Optionally pass adoptSuggestedIds (1-2 issue IDs from advisory.suggestedIssues) so the next issue proposal includes those trade-off issues; omit adoptSuggestedIds to reset to filing.proposedIssues.",
+        "Reject the current proposed issue list (pass view.issueNegotiation.proposedHash). Optionally pass adoptSuggestedIds (1-2 issue IDs from SUGGESTED_ISSUES_AVAILABLE / advisory.adoptableSuggestedIds / advisory.suggestedIssues) so the next issue proposal includes those trade-off issues (then attach covering bounds/mandate on confirm_issues); omit adoptSuggestedIds to reset to filing.proposedIssues.",
       inputSchema: {
         disputeId,
         issuesHash: z.string().min(1).describe("Exact view.issueNegotiation.proposedHash being rejected"),

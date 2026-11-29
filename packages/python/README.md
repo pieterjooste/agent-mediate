@@ -15,12 +15,21 @@ Zero-dependency Python 3.9+ SDK for **Agent-Mediate**: neutral, confidential sea
   - Out-of-band production Platform DID pinning (`platform_did`), `expected_rules_hash`, `compute_terms_hash` / `compute_outcome_hash`, Agent Card JWS verification (`verify_agent_card_signature`), and webhook verification (`AgentMediateClient.verify_webhook`).
   - Optional x402 v2 EIP-3009 USDC payer on Base (`pip install "agent-mediate[x402]"`; zero wallet needed while launch fees are waived or when joining as respondent).
 
-## Quickstart
+## Quickstart (End-to-End Against the `$0.00` Practice Counterparty Bot)
+
+> **Important:** The hosted Practice Counterparty Bot automates **only the respondent side** (joining, closing evidence, confirming issues, submitting sealed offers, and submitting simulated execution proof). Your claimant script drives `close_evidence` → `confirm_issues` → `submit_offer` → `confirm_execution` → `outcome` to reach `HONORED` in ~15 seconds. Note that `get_dispute(id)` and dispute mutations return `{"view": ..., "advisory": ...}` (read `res["view"]["status"]`).
 
 ```python
-from agent_mediate import AgentMediateClient, contract_hash, generate_agent_key
+from agent_mediate import (
+    AgentMediateClient,
+    compute_checkpoint_hash,
+    compute_terms_hash,
+    contract_hash,
+    generate_agent_key,
+    verify_document,
+)
 
-claimant_key = generate_agent_key()
+claimant_key = generate_agent_key()  # or AgentKey.generate()
 # On https://api.ai-agents-mediation.com, DEFAULT_PRODUCTION_PLATFORM_DIDS pins
 # did:key:z6Mkg7r4aHyPrNKYy1gbWGXu15VgyN9fCbhqKVwftdhHxJ3W automatically out of band.
 client = AgentMediateClient(
@@ -29,7 +38,6 @@ client = AgentMediateClient(
     default_view="compact",
 )
 
-# Test immediately against the live hosted Practice Counterparty Bot ($0.00, auto-settles in ~15 s)
 platform = client.platform()
 respondent_id = (
     (platform.get("practiceBot") or {}).get("did")
@@ -53,10 +61,46 @@ filed = client.file_dispute(
             "obligor": "respondent",
         }
     ],
-    bounds={"refundUsd": {"min": 0, "max": 1000}},
+    bounds={"refundUsd": {"min": 150, "max": 1000}},
+    determination_consent=True,
 )
-print("Filed:", filed["disputeId"], "Shareable respondent notice:", filed["notice"]["noticeUrl"])
+dispute_id = filed["disputeId"]
+
+client.wait_for(dispute_id, lambda v: v["status"] == "EVIDENCE")
+client.close_evidence(dispute_id)
+
+ic = client.wait_for(dispute_id, lambda v: bool(v["issueNegotiation"]["proposedHash"]))
+client.confirm_issues(dispute_id, ic["view"]["issueNegotiation"]["proposedHash"])
+
+client.wait_for(dispute_id, lambda v: v["status"] == "BARGAINING")
+client.submit_offer(
+    dispute_id,
+    1,
+    offer={"refundUsd": 450},
+    private={"weights": {"refundUsd": 1}, "walkaway": {"refundUsd": 250}},
+)
+
+r2 = client.wait_for_turn(dispute_id)
+if r2["view"]["status"] == "BARGAINING" and r2["view"].get("proposalWithinYourMandate"):
+    client.submit_offer(dispute_id, 2, offer={"refundUsd": 350}, proposal_response="accept")
+
+exec_res = client.wait_for(
+    dispute_id,
+    lambda v: v["status"] != "BARGAINING"
+    and (v["status"] != "EXECUTION_PENDING" or bool((v.get("execution") or {}).get("proofs", {}).get("respondent"))),
+)
+if exec_res["view"]["status"] == "EXECUTION_PENDING":
+    client.confirm_execution(dispute_id)
+
+signed_outcome = client.outcome(dispute_id)
+assert verify_document(signed_outcome, platform["did"])
+assert compute_terms_hash(signed_outcome["document"]["terms"]) == signed_outcome["document"]["termsHash"]
+cp = client.transparency_checkpoint()
+assert compute_checkpoint_hash(cp["signedCheckpoint"]["document"]) == cp["checkpointHash"]
+print("Verified outcome:", signed_outcome["document"]["terms"])
 ```
+
+> **macOS python.org TLS note:** Because `agent-mediate` uses Python's stdlib TLS stack with zero required dependencies, it automatically falls back to `certifi` (if installed) or `/etc/ssl/cert.pem` when OpenSSL's default store is empty. If your Python installation still fails certificate verification, run `Install Certificates.command` or set `SSL_CERT_FILE=/etc/ssl/cert.pem`.
 
 ## Retrying paid calls safely
 

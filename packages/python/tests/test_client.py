@@ -6,6 +6,7 @@ import email.utils
 import hashlib
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -338,8 +339,12 @@ class PythonClientAndPayerTests(unittest.TestCase):
             verify_key_history,
         )
 
-        # 1. PR-L8: exported __version__, compute_terms_hash, compute_outcome_hash
-        self.assertEqual(am.__version__, "0.2.2")
+        # 1. PR-L8: exported __version__ matches pyproject.toml, compute_terms_hash, compute_outcome_hash
+        pyproject_path = os.path.join(os.path.dirname(__file__), "..", "pyproject.toml")
+        with open(pyproject_path, "r", encoding="utf-8") as fh:
+            pyproject_ver = re.search(r'^version\s*=\s*"([^"]+)"', fh.read(), re.MULTILINE)
+        self.assertIsNotNone(pyproject_ver)
+        self.assertEqual(am.__version__, pyproject_ver.group(1))
         terms_h = compute_terms_hash({"refundUsd": 420})
         self.assertEqual(len(terms_h), 64)
         outcome_h = compute_outcome_hash(
@@ -1712,6 +1717,36 @@ class PythonClientAndPayerTests(unittest.TestCase):
         )
         self.assertEqual(corrob_res["standing"]["strength"], "domain-corroborated")
         self.assertEqual(corrob_res["standing"]["verifiedDomainCounterparties"], 1)
+
+    def test_blind_integration_ergonomics_agent_key_checkpoint_hash_and_tls_context(self) -> None:
+        """Blind-test ergonomics: AgentKey.generate()/from_pem(), compute_checkpoint_hash parity, and verified TLS CA fallback."""
+        import ssl
+        import agent_mediate as am
+        from agent_mediate.client import _build_ssl_context
+
+        # 1. AgentKey.generate() and AgentKey.from_pem() convenience classmethods
+        k = am.AgentKey.generate()
+        self.assertTrue(am.is_did_key(k.did))
+        k2 = am.AgentKey.from_pem(k.to_pem())
+        self.assertEqual(k2.did, k.did)
+        self.assertEqual(k2.seed, k.seed)
+
+        # 2. compute_checkpoint_hash matches agent-mediate/checkpoint-chain/v1\n + canonical_json(doc)
+        sample_cp_doc = {
+            "type": "agent-mediate/transparency-checkpoint/v1",
+            "checkpointSeq": 12,
+            "merkleRoot": "f" * 64,
+            "disputeCount": 16,
+            "prevCheckpointHash": "0" * 64,
+        }
+        expected = am.sha256_hex("agent-mediate/checkpoint-chain/v1\n" + am.canonical_json(sample_cp_doc))
+        self.assertEqual(am.compute_checkpoint_hash(sample_cp_doc), expected)
+
+        # 3. _build_ssl_context always keeps full certificate + hostname verification enabled
+        ctx = _build_ssl_context()
+        self.assertIsInstance(ctx, ssl.SSLContext)
+        self.assertTrue(ctx.check_hostname)
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
 
 
 if __name__ == "__main__":

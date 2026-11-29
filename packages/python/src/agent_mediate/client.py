@@ -43,6 +43,7 @@ from .protocol import (
     DISPUTE_INVITE_TYPE,
     HONOURS_ATTESTATION_TYPE,
     WEBHOOK_SIGNATURE_TAG,
+    compute_checkpoint_hash,
     compute_outcome_hash,
     compute_terms_hash,
     did_key_from_ed25519_jwk,
@@ -327,8 +328,44 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _build_ssl_context() -> ssl.SSLContext:
+    """
+    Create a verified default TLS context. On macOS python.org builds where
+    `Install Certificates.command` has not been run, OpenSSL may load 0 root CAs;
+    fall back to `certifi` (if installed) or standard OS CA bundles without ever
+    weakening certificate or hostname verification.
+    """
+    ctx = ssl.create_default_context()
+    try:
+        if ctx.cert_store_stats().get("x509_ca", 0) == 0:
+            cafile: Optional[str] = None
+            try:
+                import certifi  # type: ignore[import-not-found]
+
+                candidate = certifi.where()
+                if candidate and os.path.isfile(candidate):
+                    cafile = candidate
+            except Exception:
+                pass
+            if cafile is None:
+                for path in (
+                    "/etc/ssl/cert.pem",
+                    "/etc/ssl/certs/ca-certificates.crt",
+                    "/etc/pki/tls/certs/ca-bundle.crt",
+                ):
+                    if os.path.isfile(path):
+                        cafile = path
+                        break
+            if cafile is not None:
+                ctx.load_verify_locations(cafile=cafile)
+    except Exception:
+        pass
+    return ctx
+
+
 def _make_default_transport(timeout_seconds: Optional[float]) -> TransportLike:
-    opener = urllib.request.build_opener(_NoRedirectHandler())
+    ssl_ctx = _build_ssl_context()
+    opener = urllib.request.build_opener(_NoRedirectHandler(), urllib.request.HTTPSHandler(context=ssl_ctx))
 
     def _transport(method: str, url: str, headers: Mapping[str, str], body: Optional[bytes]) -> HttpResponse:
         req = urllib.request.Request(url, data=body, headers=dict(headers), method=method)
@@ -362,6 +399,16 @@ def _make_default_transport(timeout_seconds: Optional[float]) -> TransportLike:
                     err.close()
                 except Exception:
                     pass
+        except urllib.error.URLError as err:
+            if isinstance(err.reason, ssl.SSLCertVerificationError):
+                raise AgentMediateError(
+                    0,
+                    "TLS_VERIFICATION_FAILED",
+                    f"TLS certificate verification failed: {err.reason}. "
+                    "On macOS python.org installs, set SSL_CERT_FILE=/etc/ssl/cert.pem, "
+                    "run Install Certificates.command, or install certifi.",
+                ) from err
+            raise
 
     return _transport
 
@@ -857,7 +904,7 @@ class AgentMediateClient:
         calldata = doc.get("baseAnchorCalldata")
         if not isinstance(calldata, str) or calldata.lower() != expected_calldata.lower():
             raise AgentMediateError(0, mismatch_code, "checkpoint baseAnchorCalldata does not match (checkpointSeq, merkleRoot)")
-        expected_hash = sha256_hex("agent-mediate/checkpoint-chain/v1\n" + canonical_json(doc))
+        expected_hash = compute_checkpoint_hash(doc)
         if cp.get("checkpointHash") != expected_hash:
             raise AgentMediateError(0, mismatch_code, "checkpointHash does not match signed checkpoint document")
         anchor = cp.get("anchor")
@@ -2826,7 +2873,7 @@ def _pinned_socket_get_bounded(
                 raw_sock.settimeout(timeout_sec)
                 raw_sock.connect((pin_addr, port))
                 if scheme == "https":
-                    ctx = ssl.create_default_context()
+                    ctx = _build_ssl_context()
                     sock = ctx.wrap_socket(raw_sock, server_hostname=sni_host or hostname)
                 else:
                     sock = raw_sock
@@ -2834,7 +2881,7 @@ def _pinned_socket_get_bounded(
                 conn.sock = sock
             else:
                 if scheme == "https":
-                    conn = http.client.HTTPSConnection(hostname, port=port, timeout=timeout_sec)
+                    conn = http.client.HTTPSConnection(hostname, port=port, timeout=timeout_sec, context=_build_ssl_context())
                 else:
                     conn = http.client.HTTPConnection(hostname, port=port, timeout=timeout_sec)
             conn.request("GET", target_path, headers={"Host": host_header, "Accept": accept, "Connection": "close"})

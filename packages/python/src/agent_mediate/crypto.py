@@ -278,6 +278,14 @@ class AgentKey:
     def __repr__(self) -> str:
         return f"AgentKey(did={self.did!r})"
 
+    @classmethod
+    def generate(cls) -> "AgentKey":
+        return generate_agent_key()
+
+    @classmethod
+    def from_pem(cls, pem: str) -> "AgentKey":
+        return agent_key_from_pem(pem)
+
     def sign_bytes(self, data: bytes) -> bytes:
         return ed25519_sign(self.seed, data)
 

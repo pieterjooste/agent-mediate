@@ -15,7 +15,7 @@ import {
   verifyMandateSignature,
   type Mandate,
 } from "@agent-mediate/sdk";
-import { parseBoundSpec, parseDurationMs, runCli } from "../src/cli.ts";
+import { MCP_CLI_VERSION, parseBoundSpec, parseDurationMs, runCli } from "../src/cli.ts";
 import { validateConfiguredMandates } from "../src/index.ts";
 
 function captureCli(argv: string[], opts: { home: string; now?: () => number; env?: NodeJS.ProcessEnv } = { home: tmpdir() }) {
@@ -74,7 +74,12 @@ describe("@agent-mediate/mcp setup & principal authority CLI", () => {
       assert.equal(parsed1.rulesHash, RULES_HASH);
       assert.equal(parsed1.mcpConfig.mcpServers["agent-mediate"].env.AGENT_MEDIATE_PLATFORM_DID, parsed1.platformDid);
       assert.equal(parsed1.mcpConfig.mcpServers["agent-mediate"].env.AGENT_MEDIATE_EXPECTED_RULES_HASH, RULES_HASH);
+      assert.deepEqual(
+        (parsed1.mcpConfig.mcpServers["agent-mediate"] as unknown as { args: string[] }).args,
+        ["-y", `@agent-mediate/mcp@${MCP_CLI_VERSION}`],
+      );
       assert.match(parsed1.claudeCodeCommand, /^claude mcp add agent-mediate /);
+      assert.ok(parsed1.claudeCodeCommand.endsWith(` -- npx -y @agent-mediate/mcp@${MCP_CLI_VERSION}`));
 
       if (process.platform !== "win32") {
         assert.equal(statSync(targetDir).mode & 0o777, 0o700);

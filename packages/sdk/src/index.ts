@@ -83,9 +83,11 @@ export {
 export {
   BASE_ANCHOR_MAGIC,
   buildCheckpointMerkleTree,
+  CHECKPOINT_CHAIN_DOMAIN,
   checkpointLeafHash,
   checkpointNodeHash,
   compactViewFor,
+  computeCheckpointHash,
   computeDeclaredInputCommitment,
   computeOutcomeHash,
   computeProposalKeyCommitment,
