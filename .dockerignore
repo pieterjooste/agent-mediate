@@ -1,0 +1,13 @@
+.git
+node_modules
+packages/*/dist
+packages/python
+examples
+testdata
+docs
+skills
+*.pem
+*.key
+*.log
+*.tgz
+.DS_Store
