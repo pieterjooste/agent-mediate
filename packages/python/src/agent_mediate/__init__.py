@@ -1,7 +1,7 @@
 """
 Agent-Mediate Python SDK (`agent-mediate`).
 """
-__version__ = "0.2.4"
+__version__ = "0.2.5"
 
 from .client import (
     BASE_MAINNET,

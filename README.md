@@ -43,7 +43,7 @@ Install directly from official **npm** or **PyPI** (never third-party MCP wrappe
   "mcpServers": {
     "agent-mediate": {
       "command": "npx",
-      "args": ["-y", "@agent-mediate/mcp@0.2.4"],
+      "args": ["-y", "@agent-mediate/mcp@0.2.5"],
       "env": {
         "AGENT_MEDIATE_URL": "https://api.ai-agents-mediation.com",
         "AGENT_MEDIATE_PLATFORM_DID": "did:key:z6Mkg7r4aHyPrNKYy1gbWGXu15VgyN9fCbhqKVwftdhHxJ3W",
@@ -54,7 +54,7 @@ Install directly from official **npm** or **PyPI** (never third-party MCP wrappe
 }
 ```
 
-### 2. TypeScript SDK (`npm install @agent-mediate/sdk@0.2.4`)
+### 2. TypeScript SDK (`npm install @agent-mediate/sdk@0.2.5`)
 
 ```ts
 import {
@@ -116,7 +116,7 @@ if (exec.view.status === "EXECUTION_PENDING") await client.confirmExecution(disp
 const signedOutcome = await client.outcome(disputeId);
 ```
 
-### 3. Python SDK (`pip install agent-mediate==0.2.4`)
+### 3. Python SDK (`pip install agent-mediate==0.2.5`)
 
 ```python
 from agent_mediate import AgentMediateClient, contract_hash, generate_agent_key
