@@ -1164,7 +1164,7 @@ export function createMcpServer(baseClient: AgentMediateClient<"full" | "compact
     };
   };
   const server = new McpServer(
-    { name: "agent-mediate", version: "0.2.3" },
+    { name: "agent-mediate", version: "0.2.4" },
     {
       instructions:
         "Agent-Mediate resolves disputes between autonomous agents. " +

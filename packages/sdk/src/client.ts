@@ -85,6 +85,7 @@ export class PaymentRequiredError extends AgentMediateError {
 
 export interface PlatformInfo {
   did: string;
+  platformDid?: string;
   didWeb?: string;
   didDocument?: string;
   keyHistory?: string;
@@ -107,6 +108,7 @@ export interface PlatformInfo {
     nonBinding?: boolean;
     honoursEligible?: boolean;
     description?: string;
+    statusEndpointTemplate?: string;
     claimantSteps?: string[];
   };
   termsOfService?: string;
@@ -510,6 +512,38 @@ export interface VerifyInviteOptions {
   contractHash?: string;
   rulesVersion?: string;
   allowThirdParty?: boolean;
+}
+
+export interface GetPublicInviteOptions extends VerifyInviteOptions {
+  /** Verify `signedInvite` signature & envelope bindings against the pinned/verified platform DID (default: `true`). */
+  verify?: boolean;
+}
+
+export interface PublicInviteView {
+  inviteId: string;
+  status: "PENDING" | "ACCEPTED" | "FILED" | "EXPIRED";
+  environment: string;
+  platformDid: string;
+  claimantId: string;
+  respondentId: string | null;
+  contractHash: string;
+  feeMode: "FILER_PAYS";
+  respondentFeeDue: boolean;
+  expiresAt: number | null;
+  disputeId: string | null;
+  inviteUrl: string;
+  signedInvite: SignedDocument<DisputeInviteDocument>;
+  delivery?: NoticeDelivery;
+  onboarding?: {
+    aiAssistantPrompt: string;
+    mcpCommand: string;
+    typescriptSdk: string;
+    pythonSdk: string;
+    acceptEndpoint: string;
+    inviteEndpoint: string;
+    llmsTxtUrl: string;
+  };
+  securityNote?: string;
 }
 
 export interface JoinInput extends MandateInput {
@@ -1184,15 +1218,53 @@ export class AgentMediateClient<DefaultView extends ViewOption = "full"> {
     return res;
   }
 
+  /**
+   * Fetch public invite metadata (`GET /i/:token?format=json`) from either a bare invite token or a same-origin
+   * `/i/<token>` capability URL (normalising the apex `https://ai-agents-mediation.com` origin to the API origin),
+   * verifying `signedInvite` and envelope field bindings by default.
+   */
+  async getPublicInvite(inviteUrlOrToken: string, opts: GetPublicInviteOptions = {}): Promise<PublicInviteView> {
+    const token = extractInviteToken(inviteUrlOrToken, this.baseUrl);
+    const res = await this.getPublic<PublicInviteView>(
+      `/i/${encodeURIComponent(token)}?format=json`,
+      "HTTP_ERROR",
+      `could not read /i/${token}`,
+    );
+    if (opts.verify !== false) {
+      if (!res?.signedInvite || typeof res.signedInvite !== "object") {
+        throw new AgentMediateError(0, "INVITE_MISMATCH", "public invite response is missing signedInvite");
+      }
+      const doc = await this.verifyInvite(res.signedInvite, opts);
+      if (
+        res.inviteId !== doc.inviteId ||
+        res.claimantId !== doc.claimantId ||
+        res.contractHash !== doc.contractHash ||
+        res.inviteUrl !== doc.inviteUrl ||
+        res.environment !== doc.environment ||
+        (doc.respondentId !== null && res.respondentId !== doc.respondentId)
+      ) {
+        throw new AgentMediateError(0, "INVITE_MISMATCH", "public invite metadata disagrees with signedInvite.document");
+      }
+      if (doc.respondentId === null && res.respondentId !== null && !isDidKey(res.respondentId)) {
+        throw new AgentMediateError(0, "INVITE_MISMATCH", "public invite respondentId is malformed");
+      }
+    }
+    return res;
+  }
+
   /** Read mediation invite status (`GET /v1/invites/:id`), optionally passing `?token=` for an unbound cold respondent. */
   getInvite(id: string, opts?: { token?: string }): Promise<InviteStatus> {
     const q = opts?.token ? `?token=${encodeURIComponent(opts.token)}` : "";
     return this.get(`/v1/invites/${encodeURIComponent(id)}${q}`);
   }
 
-  /** Accept a `$0.00` mediation invite (`POST /v1/invites/:token/accept`) using your authenticated respondent `did:key`. */
+  /**
+   * Accept a `$0.00` mediation invite (`POST /v1/invites/:token/accept`) using your authenticated respondent `did:key`.
+   * Accepts either a bare token or a same-origin `/i/<token>` capability URL.
+   */
   acceptInvite(token: string, input: AcceptInviteInput = {}, idempotencyKey?: string): Promise<InviteAccepted> {
-    return this.post(`/v1/invites/${encodeURIComponent(token)}/accept`, input, idempotencyKey);
+    const resolved = token.includes("://") ? extractInviteToken(token, this.baseUrl) : token;
+    return this.post(`/v1/invites/${encodeURIComponent(resolved)}/accept`, input, idempotencyKey);
   }
 
   /**
@@ -2477,6 +2549,55 @@ export function createWebhookReplayGuard(opts: WebhookReplayGuardOptions = {}): 
     },
     clear: () => seen.clear(),
   };
+}
+
+const INVITE_TOKEN_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+function extractInviteToken(inviteUrlOrToken: string, baseUrl: string): string {
+  if (typeof inviteUrlOrToken !== "string" || !inviteUrlOrToken.trim()) {
+    throw new Error("inviteUrlOrToken must be a non-empty invite token or capability URL");
+  }
+  const raw = inviteUrlOrToken.trim();
+  if (/[\x00-\x20\x7f\\]/.test(raw)) {
+    throw new Error("inviteUrlOrToken contains invalid characters");
+  }
+  if (raw.includes("://")) {
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      throw new Error(`invalid invite URL: ${raw}`);
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(`invite URL must use http:// or https://, got ${parsed.protocol}`);
+    }
+    if (parsed.username !== "" || parsed.password !== "" || parsed.hash !== "") {
+      throw new Error("invite URL must not contain credentials or fragments");
+    }
+    const baseParsed = new URL(baseUrl);
+    const originUrl = normalizeBaseUrl(parsed.origin);
+    const baseOrigin = normalizeBaseUrl(baseParsed.origin);
+    if (originUrl !== baseOrigin) {
+      throw new AgentMediateError(0, "INVITE_MISMATCH", `invite URL origin ${originUrl} does not match client baseUrl ${baseOrigin}`);
+    }
+    const basePath = baseParsed.pathname === "/" ? "" : baseParsed.pathname.replace(/\/+$/, "");
+    let relPath = parsed.pathname;
+    if (basePath) {
+      if (!relPath.startsWith(`${basePath}/`)) {
+        throw new AgentMediateError(0, "INVITE_MISMATCH", `invite URL path ${parsed.pathname} does not match client baseUrl path ${basePath}`);
+      }
+      relPath = relPath.slice(basePath.length);
+    }
+    const match = /^\/i\/([A-Za-z0-9_-]{1,128})$/.exec(relPath);
+    if (!match) {
+      throw new Error(`invite URL path must match /i/<token>, got ${parsed.pathname}`);
+    }
+    return match[1]!;
+  }
+  if (!INVITE_TOKEN_RE.test(raw)) {
+    throw new Error("invalid invite token");
+  }
+  return raw;
 }
 
 /** sha256 hex of evidence content (the content itself is never uploaded). */

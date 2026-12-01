@@ -42,7 +42,7 @@ import {
 } from "@agent-mediate/sdk";
 import { validateConfiguredMandates, validateMaxBoundsCeiling } from "./index.ts";
 
-export const MCP_CLI_VERSION = "0.2.3";
+export const MCP_CLI_VERSION = "0.2.4";
 export const CLI_SUBCOMMANDS: ReadonlySet<string> = new Set([
   "init",
   "sign-mandate",

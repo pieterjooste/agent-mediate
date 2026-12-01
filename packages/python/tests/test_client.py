@@ -1748,6 +1748,225 @@ class PythonClientAndPayerTests(unittest.TestCase):
         self.assertTrue(ctx.check_hostname)
         self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
 
+    def test_happy_eyeballs_interleaving_and_blackholed_ipv6_fallback(self) -> None:
+        """RFC 8305 Happy Eyeballs interleaves families and connects via IPv4 in ~50ms when IPv6 stalls."""
+        import errno as _errno
+        import socket as _socket
+        import time as _time
+        from unittest import mock
+        from agent_mediate.client import _create_connection_happy_eyeballs, _interleave_addrinfos
+
+        # 1. Interleaving alternates families starting with first returned family and deduplicates
+        raw_infos = [
+            (_socket.AF_INET6, _socket.SOCK_STREAM, 6, "", ("2001:db8::1", 443, 0, 0)),
+            (_socket.AF_INET6, _socket.SOCK_STREAM, 6, "", ("2001:db8::2", 443, 0, 0)),
+            (_socket.AF_INET6, _socket.SOCK_STREAM, 6, "", ("2001:db8::1", 443, 0, 0)),  # dup
+            (_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("203.0.113.1", 443)),
+            (_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("203.0.113.2", 443)),
+        ]
+        ordered = _interleave_addrinfos(raw_infos)
+        self.assertEqual(
+            [item[4][0] for item in ordered],
+            ["2001:db8::1", "203.0.113.1", "2001:db8::2", "203.0.113.2"],
+        )
+
+        # 2. Staggered selector test: blackholed IPv6 candidate #1 stays pending (EINPROGRESS on non-writable listening fd)
+        #    while candidate #2 (real socketpair fd -> writable in DefaultSelector with SO_ERROR == 0) wins after ~50ms!
+        #    Uses OS-level socketpair so the test exercises real selectors.DefaultSelector even inside loopback-restricted sandboxes.
+        stall_fd_sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        stall_fd_sock.bind(("127.0.0.1", 0))
+        stall_fd_sock.listen(1)
+        win_client, win_peer = _socket.socketpair()
+        real_socket_cls = _socket.socket
+
+        class _FakeAsyncSocket(real_socket_cls):
+            def __init__(self, inner: _socket.socket, *, stall: bool) -> None:
+                self._closed = False
+                self._inner = inner
+                self._stall = stall
+                self._blocking = True
+                self._timeout: Any = None
+
+            def fileno(self) -> int:
+                return self._inner.fileno()
+
+            def setblocking(self, flag: bool) -> None:
+                self._blocking = flag
+                self._inner.setblocking(flag)
+
+            def settimeout(self, value: Any) -> None:
+                self._timeout = value
+                self._inner.settimeout(value)
+
+            def connect_ex(self, _sa: Any) -> int:
+                return _errno.EINPROGRESS
+
+            def getsockopt(self, level: int, optname: int, *args: Any) -> Any:
+                return self._inner.getsockopt(level, optname, *args)
+
+            def sendall(self, data: Any, *args: Any) -> Any:
+                return self._inner.sendall(data, *args)
+
+            def close(self) -> None:
+                self._closed = True
+                self._inner.close()
+
+        stalled_instances: list[_FakeAsyncSocket] = []
+
+        def fake_socket(af: int, _socktype: int, _proto: int) -> Any:
+            if af == _socket.AF_INET6:
+                s = _FakeAsyncSocket(stall_fd_sock, stall=True)
+                stalled_instances.append(s)
+                return s
+            return _FakeAsyncSocket(win_client, stall=False)
+
+        def fake_getaddrinfo(_host: str, port: int, _family: int, _type: int) -> list[Any]:
+            return [
+                (_socket.AF_INET6, _socket.SOCK_STREAM, 0, "", ("2001:db8::1", port, 0, 0)),
+                (_socket.AF_INET, _socket.SOCK_STREAM, 0, "", ("127.0.0.1", port)),
+            ]
+
+        try:
+            t0 = _time.monotonic()
+            with mock.patch("agent_mediate.client.socket.socket", side_effect=fake_socket):
+                conn = _create_connection_happy_eyeballs(
+                    ("dual-stack.example", 443),
+                    timeout=5.0,
+                    delay_seconds=0.05,
+                    getaddrinfo_fn=fake_getaddrinfo,
+                )
+            elapsed = _time.monotonic() - t0
+            try:
+                self.assertGreaterEqual(elapsed, 0.04, "Happy Eyeballs should stagger candidate #2 by delay_seconds")
+                self.assertLess(elapsed, 1.5, f"Happy Eyeballs should fall back to IPv4 quickly, took {elapsed:.2f}s")
+                self.assertEqual(len(stalled_instances), 1)
+                self.assertTrue(stalled_instances[0]._closed, "losing IPv6 socket must be closed cleanly")
+                self.assertTrue(conn._blocking)  # type: ignore[attr-defined]
+                self.assertEqual(conn._timeout, 5.0)  # type: ignore[attr-defined]
+                conn.sendall(b"ping")
+                self.assertEqual(win_peer.recv(4), b"ping")
+            finally:
+                conn.close()
+        finally:
+            try:
+                stall_fd_sock.close()
+            except Exception:
+                pass
+            win_peer.close()
+
+    def test_get_public_invite_and_capability_url_safety(self) -> None:
+        """get_public_invite supports bare tokens, same-origin & apex capability URLs, verifies signedInvite, and blocks SSRF/tampering."""
+        import agent_mediate as am
+        from agent_mediate.client import _extract_invite_token
+
+        platform = am.generate_agent_key()
+        claimant = am.generate_agent_key()
+        respondent = am.generate_agent_key()
+        base = "https://api.ai-agents-mediation.com"
+        token = "9ry6EqyHmGS_Q2jyd62dQw4VNx44l6eG"
+        contract = "a" * 64
+        invite_url = f"{base}/i/{token}"
+
+        # Apex normalization & SSRF/traversal checks
+        self.assertEqual(_extract_invite_token(token, base), token)
+        self.assertEqual(_extract_invite_token(invite_url, base), token)
+        self.assertEqual(_extract_invite_token(f"https://ai-agents-mediation.com/i/{token}?format=json", base), token)
+        with self.assertRaises(am.AgentMediateError) as ctx:
+            _extract_invite_token(f"https://evil.example/i/{token}", base)
+        self.assertEqual(ctx.exception.code, "INVITE_MISMATCH")
+        with self.assertRaises(ValueError):
+            _extract_invite_token(f"{base}/v1/platform", base)
+        with self.assertRaises(ValueError):
+            _extract_invite_token("../evil", base)
+
+        invite_doc = {
+            "type": am.DISPUTE_INVITE_TYPE,
+            "inviteId": "inv_0123456789abcdef0123456789abcdef",
+            "environment": "production",
+            "rulesVersion": "1.4.0",
+            "claimantId": claimant.did,
+            "respondentId": None,
+            "contractHash": contract,
+            "createdAt": 1_760_000_000_000,
+            "expiresAt": 1_760_604_800_000,
+            "inviteUrl": invite_url,
+            "acceptEndpoint": f"{base}/v1/invites/{token}/accept",
+            "inviteEndpoint": f"{base}/v1/invites/inv_0123456789abcdef0123456789abcdef",
+            "llmsTxtUrl": f"{base}/llms.txt",
+        }
+        signed_invite = am.sign_document(invite_doc, platform, created_ms=1_760_000_000_000)
+        pub_payload = {
+            "inviteId": invite_doc["inviteId"],
+            "status": "PENDING",
+            "environment": "production",
+            "platformDid": platform.did,
+            "claimantId": claimant.did,
+            "respondentId": None,
+            "contractHash": contract,
+            "feeMode": "FILER_PAYS",
+            "respondentFeeDue": False,
+            "expiresAt": invite_doc["expiresAt"],
+            "disputeId": None,
+            "inviteUrl": invite_url,
+            "signedInvite": signed_invite,
+        }
+        seen_urls: list[str] = []
+        tampered = [False]
+
+        def fake_transport(method: str, url: str, _headers: Any, _body: Any) -> HttpResponse:
+            seen_urls.append(f"{method} {url}")
+            if method == "GET" and url == f"{base}/i/{token}?format=json":
+                payload = dict(pub_payload)
+                if tampered[0]:
+                    payload["claimantId"] = respondent.did
+                return HttpResponse(200, {"content-type": "application/json"}, json.dumps(payload))
+            if method == "POST" and url == f"{base}/v1/invites/{token}/accept":
+                return HttpResponse(
+                    200,
+                    {"content-type": "application/json"},
+                    json.dumps(
+                        {
+                            "inviteId": invite_doc["inviteId"],
+                            "status": "ACCEPTED",
+                            "claimantId": claimant.did,
+                            "respondentId": respondent.did,
+                            "respondentIdentity": "unverified",
+                            "createdAt": 1_760_000_000_000,
+                            "acceptedAt": 1_760_000_001_000,
+                            "expiresAt": invite_doc["expiresAt"],
+                            "webhookRegistered": False,
+                            "summary": "SLA dispute",
+                        }
+                    ),
+                )
+            return HttpResponse(404, {}, "{}")
+
+        client = am.AgentMediateClient(
+            base_url=base,
+            agent_key=respondent,
+            platform_did=platform.did,
+            expected_environment="production",
+            transport=fake_transport,
+            now_ms=lambda: 1_760_000_001_000,
+        )
+        # Works with bare token and apex capability URL
+        got1 = client.get_public_invite(token)
+        self.assertEqual(got1["inviteId"], invite_doc["inviteId"])
+        got2 = client.get_public_invite(f"https://ai-agents-mediation.com/i/{token}?format=json")
+        self.assertEqual(got2["inviteUrl"], invite_url)
+
+        # Rejects envelope metadata tampering even when signedInvite itself is valid
+        tampered[0] = True
+        with self.assertRaises(am.AgentMediateError) as bad_ctx:
+            client.get_public_invite(invite_url)
+        self.assertEqual(bad_ctx.exception.code, "INVITE_MISMATCH")
+
+        # accept_invite also accepts a full capability URL
+        tampered[0] = False
+        acc = client.accept_invite(f"https://ai-agents-mediation.com/i/{token}")
+        self.assertEqual(acc["status"], "ACCEPTED")
+        self.assertIn(f"POST {base}/v1/invites/{token}/accept", seen_urls)
+
 
 if __name__ == "__main__":
     unittest.main()

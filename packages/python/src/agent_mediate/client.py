@@ -15,6 +15,7 @@ import base64
 import copy
 import datetime
 import email.utils
+import errno
 import hashlib
 import http.client
 import ipaddress
@@ -22,6 +23,7 @@ import json
 import math
 import os
 import re
+import selectors
 import socket
 import ssl
 import threading
@@ -34,7 +36,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from encodings import idna as _stdlib_idna
 from types import MappingProxyType
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .crypto import AgentKey, is_did_key
 from .jcs import canonical_json, loads_jcs_json, sha256_hex
@@ -66,6 +68,7 @@ from .protocol import (
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _TX_HASH_RE = re.compile(r"^0x[0-9a-fA-F]{64}$")
 _EVM_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+_INVITE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _UTS46_DOTS_RE = re.compile(r"[\.\u3002\uff0e\uff61]")
 _UTS46_DEVIATIONS = ("\u00df", "\u03c2", "\u200c", "\u200d")
 _MAX_SAFE_INT = 9007199254740991
@@ -231,6 +234,45 @@ _LOCAL_HONOURS_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _AMBIGUOUS_PAYMENT_CODES = frozenset({"PAYMENT_UNCONFIRMED", "FACILITATOR_UNAVAILABLE", "FACILITATOR_BUSY", "CONCURRENT_REQUEST"})
 
 
+def _extract_invite_token(invite_url_or_token: str, base_url: str) -> str:
+    """Extract and validate a bare invite token from either a token string or a same-origin `/i/<token>` capability URL."""
+    if not isinstance(invite_url_or_token, str) or not invite_url_or_token.strip():
+        raise ValueError("invite_url_or_token must be a non-empty invite token or capability URL")
+    raw = invite_url_or_token.strip()
+    if "://" in raw:
+        parsed = urllib.parse.urlsplit(raw)
+        if parsed.scheme.lower() not in ("http", "https"):
+            raise ValueError(f"invite URL must use http:// or https://, got {parsed.scheme!r}")
+        if parsed.username is not None or parsed.password is not None or parsed.fragment != "":
+            raise ValueError("invite URL must not contain credentials or fragments")
+        origin_url = normalize_base_url(f"{parsed.scheme}://{parsed.netloc}")
+        base_split = urllib.parse.urlsplit(base_url)
+        base_origin = normalize_base_url(f"{base_split.scheme}://{base_split.netloc}")
+        base_path = base_split.path.rstrip("/")
+        if origin_url != base_origin:
+            raise AgentMediateError(
+                0,
+                "INVITE_MISMATCH",
+                f"invite URL origin {origin_url} does not match client base_url {base_origin}",
+            )
+        rel_path = parsed.path
+        if base_path:
+            if not rel_path.startswith(base_path + "/"):
+                raise AgentMediateError(
+                    0,
+                    "INVITE_MISMATCH",
+                    f"invite URL path {parsed.path} does not match client base_url path {base_path}",
+                )
+            rel_path = rel_path[len(base_path) :]
+        match = re.fullmatch(r"/i/([A-Za-z0-9_-]{1,128})", rel_path)
+        if not match:
+            raise ValueError(f"invite URL path must match /i/<token>, got {parsed.path!r}")
+        return match.group(1)
+    if not _INVITE_TOKEN_RE.fullmatch(raw):
+        raise ValueError("invalid invite token")
+    return raw
+
+
 def _is_ip_host(host: str) -> bool:
     try:
         ipaddress.ip_address(host)
@@ -363,9 +405,217 @@ def _build_ssl_context() -> ssl.SSLContext:
     return ctx
 
 
+_HAPPY_EYEBALLS_DELAY_SECONDS = 0.25
+_IN_PROGRESS_ERRNOS = frozenset(
+    e
+    for e in (
+        errno.EINPROGRESS,
+        errno.EWOULDBLOCK,
+        errno.EAGAIN,
+        getattr(errno, "WSAEWOULDBLOCK", None),
+    )
+    if e is not None
+)
+
+
+def _interleave_addrinfos(infos: Sequence[Any]) -> List[Any]:
+    """Order getaddrinfo() results per RFC 8305 (Happy Eyeballs v2): alternate IPv6 and IPv4 starting with the first returned family."""
+    v6: List[Any] = []
+    v4: List[Any] = []
+    other: List[Any] = []
+    seen: set[Tuple[Any, Any, Any, Any]] = set()
+    first_family: Optional[int] = None
+    for info in infos:
+        af, socktype, proto, _canon, sa = info
+        key = (af, socktype, proto, sa)
+        if key in seen:
+            continue
+        seen.add(key)
+        if first_family is None and af in (socket.AF_INET6, socket.AF_INET):
+            first_family = af
+        if af == socket.AF_INET6:
+            v6.append(info)
+        elif af == socket.AF_INET:
+            v4.append(info)
+        else:
+            other.append(info)
+    primary, secondary = (v4, v6) if first_family == socket.AF_INET else (v6, v4)
+    ordered: List[Any] = []
+    for idx in range(max(len(primary), len(secondary))):
+        if idx < len(primary):
+            ordered.append(primary[idx])
+        if idx < len(secondary):
+            ordered.append(secondary[idx])
+    ordered.extend(other)
+    return ordered
+
+
+def _create_connection_happy_eyeballs(
+    address: Tuple[str, int],
+    timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT,  # type: ignore[attr-defined]
+    source_address: Optional[Tuple[str, int]] = None,
+    *,
+    delay_seconds: float = _HAPPY_EYEBALLS_DELAY_SECONDS,
+    getaddrinfo_fn: Optional[Callable[..., Sequence[Any]]] = None,
+) -> socket.socket:
+    """
+    Zero-dependency RFC 8305 Happy Eyeballs TCP connector for stdlib `urllib`/`http.client`.
+
+    Interleaves IPv6 and IPv4 candidates and starts the next candidate every `delay_seconds` (250 ms)
+    or immediately upon failure, capping total connect time at `timeout` instead of `N * timeout`
+    when IPv6 (AAAA) addresses are blackholed or unreachable.
+    """
+    host, port = address
+    resolver = getaddrinfo_fn or socket.getaddrinfo
+    infos = list(resolver(host, port, 0, socket.SOCK_STREAM))
+    if not infos:
+        raise OSError("getaddrinfo returns an empty list")
+    ordered = _interleave_addrinfos(infos)
+
+    global_default = getattr(socket, "_GLOBAL_DEFAULT_TIMEOUT", object())
+    effective_timeout: Optional[float] = socket.getdefaulttimeout() if timeout is global_default else timeout
+    if effective_timeout is not None:
+        effective_timeout = max(0.0, float(effective_timeout))
+
+    if len(ordered) == 1:
+        af, socktype, proto, _canon, sa = ordered[0]
+        sock = socket.socket(af, socktype, proto)
+        try:
+            if effective_timeout is not None:
+                sock.settimeout(effective_timeout)
+            if source_address is not None:
+                sock.bind(source_address)
+            sock.connect(sa)
+            return sock
+        except Exception:
+            sock.close()
+            raise
+
+    deadline = None if effective_timeout is None else (time.monotonic() + effective_timeout)
+    pending: Dict[socket.socket, Any] = {}
+    winner: Optional[socket.socket] = None
+    last_err: Optional[OSError] = None
+    next_idx = 0
+    next_attempt_at = time.monotonic()
+
+    try:
+        with selectors.DefaultSelector() as sel:
+
+            def _start_next() -> Optional[socket.socket]:
+                nonlocal next_idx, last_err, next_attempt_at
+                while next_idx < len(ordered):
+                    af, socktype, proto, _canon, sa = ordered[next_idx]
+                    next_idx += 1
+                    sock: Optional[socket.socket] = None
+                    try:
+                        sock = socket.socket(af, socktype, proto)
+                        if source_address is not None:
+                            sock.bind(source_address)
+                        sock.setblocking(False)
+                        err = sock.connect_ex(sa)
+                    except OSError as exc:
+                        last_err = exc
+                        if sock is not None:
+                            sock.close()
+                        continue
+                    if err == 0:
+                        return sock
+                    if err in _IN_PROGRESS_ERRNOS:
+                        sel.register(sock, selectors.EVENT_WRITE)
+                        pending[sock] = sa
+                        next_attempt_at = time.monotonic() + delay_seconds
+                        return None
+                    sock.close()
+                    last_err = OSError(err, os.strerror(err))
+                return None
+
+            while next_idx < len(ordered) or pending:
+                now = time.monotonic()
+                if deadline is not None and now >= deadline:
+                    break
+                if next_idx < len(ordered) and (not pending or now >= next_attempt_at):
+                    immediate = _start_next()
+                    if immediate is not None:
+                        winner = immediate
+                        break
+                if not pending:
+                    if next_idx >= len(ordered):
+                        break
+                    continue
+                now = time.monotonic()
+                remaining = None if deadline is None else max(0.0, deadline - now)
+                if remaining is not None and remaining <= 0.0:
+                    break
+                if next_idx < len(ordered):
+                    until_next = max(0.0, next_attempt_at - now)
+                    wait_s = until_next if remaining is None else min(remaining, until_next)
+                else:
+                    wait_s = remaining
+                events = sel.select(timeout=wait_s)
+                for key, _mask in events:
+                    sock: Any = key.fileobj
+                    sel.unregister(sock)
+                    pending.pop(sock, None)
+                    so_err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    if so_err == 0:
+                        winner = sock
+                        break
+                    sock.close()
+                    last_err = OSError(so_err, os.strerror(so_err))
+                    if not pending and next_idx < len(ordered):
+                        next_attempt_at = 0.0
+                if winner is not None:
+                    break
+    finally:
+        for sock in list(pending.keys()):
+            if sock is not winner:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+    if winner is not None:
+        winner.setblocking(True)
+        if timeout is not global_default:
+            winner.settimeout(effective_timeout)
+        return winner
+
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("timed out")
+    if last_err is not None:
+        raise last_err
+    raise OSError(f"could not connect to {host}:{port}")
+
+
+class _HappyEyeballsHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._create_connection = _create_connection_happy_eyeballs  # type: ignore[assignment]
+
+
+class _HappyEyeballsHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._create_connection = _create_connection_happy_eyeballs  # type: ignore[assignment]
+
+
+class _HappyEyeballsHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_HappyEyeballsHTTPConnection, req)
+
+
+class _HappyEyeballsHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: urllib.request.Request) -> Any:
+        return self.do_open(_HappyEyeballsHTTPSConnection, req, context=self._context)
+
+
 def _make_default_transport(timeout_seconds: Optional[float]) -> TransportLike:
     ssl_ctx = _build_ssl_context()
-    opener = urllib.request.build_opener(_NoRedirectHandler(), urllib.request.HTTPSHandler(context=ssl_ctx))
+    opener = urllib.request.build_opener(
+        _NoRedirectHandler(),
+        _HappyEyeballsHTTPHandler(),
+        _HappyEyeballsHTTPSHandler(context=ssl_ctx),
+    )
 
     def _transport(method: str, url: str, headers: Mapping[str, str], body: Optional[bytes]) -> HttpResponse:
         req = urllib.request.Request(url, data=body, headers=dict(headers), method=method)
@@ -1225,6 +1475,48 @@ class AgentMediateClient:
             raise AgentMediateError(0, "INVITE_MISMATCH", "inviteUrl does not match signedInvite.document.inviteUrl")
         return res
 
+    def get_public_invite(
+        self,
+        invite_url_or_token: str,
+        *,
+        verify: bool = True,
+        invite_id: Optional[str] = None,
+        claimant_id: Optional[str] = None,
+        respondent_id: Optional[str] = None,
+        contract_hash: Optional[str] = None,
+        rules_version: Optional[str] = None,
+        allow_third_party: bool = False,
+    ) -> Dict[str, Any]:
+        """Fetch public invite metadata (``GET /i/:token?format=json``) from a bare token or same-origin capability URL and verify ``signedInvite`` by default."""
+        token = _extract_invite_token(invite_url_or_token, self.base_url)
+        enc = urllib.parse.quote(token, safe="")
+        res = self._get_public(f"/i/{enc}?format=json", error_detail=f"could not read /i/{token}")
+        if verify:
+            signed_invite = res.get("signedInvite")
+            if not isinstance(signed_invite, Mapping):
+                raise AgentMediateError(0, "INVITE_MISMATCH", "public invite response is missing signedInvite")
+            doc = self.verify_invite(
+                signed_invite,
+                invite_id=invite_id,
+                claimant_id=claimant_id,
+                respondent_id=respondent_id,
+                contract_hash=contract_hash,
+                rules_version=rules_version,
+                allow_third_party=allow_third_party,
+            )
+            if (
+                res.get("inviteId") != doc.get("inviteId")
+                or res.get("claimantId") != doc.get("claimantId")
+                or res.get("contractHash") != doc.get("contractHash")
+                or res.get("inviteUrl") != doc.get("inviteUrl")
+                or res.get("environment") != doc.get("environment")
+                or (doc.get("respondentId") is not None and res.get("respondentId") != doc.get("respondentId"))
+            ):
+                raise AgentMediateError(0, "INVITE_MISMATCH", "public invite metadata disagrees with signedInvite.document")
+            if doc.get("respondentId") is None and res.get("respondentId") is not None and not is_did_key(res.get("respondentId")):
+                raise AgentMediateError(0, "INVITE_MISMATCH", "public invite respondentId is malformed")
+        return res
+
     def get_invite(self, invite_id: str, *, token: Optional[str] = None) -> Dict[str, Any]:
         """Read mediation invite status (``GET /v1/invites/:id``), optionally passing ``token`` for an unbound cold respondent."""
         enc = urllib.parse.quote(invite_id, safe="")
@@ -1238,11 +1530,12 @@ class AgentMediateClient:
         webhook_url: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Accept a ``$0.00`` mediation invite (``POST /v1/invites/:token/accept``) using your authenticated respondent ``did:key``."""
+        """Accept a ``$0.00`` mediation invite (``POST /v1/invites/:token/accept``) using your authenticated respondent ``did:key``. Accepts either a bare token or a same-origin ``/i/<token>`` capability URL."""
         body: Dict[str, Any] = {}
         if webhook_url is not None:
             body["webhookUrl"] = webhook_url
-        enc = urllib.parse.quote(token, safe="")
+        resolved = _extract_invite_token(token, self.base_url) if "://" in token else token
+        enc = urllib.parse.quote(resolved, safe="")
         return self._post(f"/v1/invites/{enc}/accept", body, idempotency_key=idempotency_key)
 
     def discover_respondent(
