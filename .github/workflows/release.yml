@@ -65,11 +65,22 @@ jobs:
                   assert.equal(pkg.version, expected, `${p} packages[].version ${pkg.version} !== ${expected}`);
                 }
               }
+              for (const [dep, range] of Object.entries(json.dependencies ?? {})) {
+                if (dep.startsWith("@agent-mediate/")) {
+                  assert.equal(range, `^${expected}`, `${p} dependency ${dep}=${range} !== ^${expected}`);
+                }
+              }
             }
+            const mcpIdx = readFileSync("packages/mcp/src/index.ts", "utf8");
+            const mcpMatch = /export const MCP_VERSION = "([^"]+)"/.exec(mcpIdx);
+            assert.equal(mcpMatch?.[1], expected, `packages/mcp/src/index.ts MCP_VERSION ${mcpMatch?.[1]} !== ${expected}`);
             const pyproject = readFileSync("packages/python/pyproject.toml", "utf8");
             const pyMatch = /^version\s*=\s*"([^"]+)"/m.exec(pyproject);
             assert.equal(pyMatch?.[1], expected, `packages/python/pyproject.toml version ${pyMatch?.[1]} !== ${expected}`);
-            console.log(`Verified release version ${expected} across all 6 manifests.`);
+            const pyInit = readFileSync("packages/python/src/agent_mediate/__init__.py", "utf8");
+            const pyInitMatch = /^__version__\s*=\s*"([^"]+)"/m.exec(pyInit);
+            assert.equal(pyInitMatch?.[1], expected, `packages/python/src/agent_mediate/__init__.py __version__ ${pyInitMatch?.[1]} !== ${expected}`);
+            console.log(`Verified release version ${expected} across all manifests and runtime version constants.`);
           '
 
       - name: Install dependencies (lifecycle scripts disabled)
@@ -86,6 +97,7 @@ jobs:
 
   publish:
     name: Publish to npm & PyPI via OIDC Trusted Publishing
+    if: github.repository == 'pieterjooste/agent-mediate'
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -110,15 +122,20 @@ jobs:
           cache: "npm"
 
       - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
-        run: npm install -g npm@^11.6.0
+        run: |
+          if node -e 'const [a,b,c] = process.argv[1].split(".").map(Number); process.exit((a > 11 || (a === 11 && (b > 5 || (b === 5 && c >= 1)))) ? 0 : 1)' "$(npm --version)"; then
+            echo "npm $(npm --version) already meets >= 11.5.1"
+          else
+            npm install -g --ignore-scripts npm@11.6.2
+          fi
 
       - name: Set up Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
-      - name: Install uv for PEP 740 OIDC PyPI publishing
-        run: python3 -m pip install --upgrade "uv>=0.6.0"
+      - name: Install pinned uv for PEP 740 OIDC PyPI publishing
+        run: python3 -m pip install --no-cache-dir "uv==0.6.14"
 
       - name: Install workspace dependencies (lifecycle scripts disabled)
         run: npm ci --ignore-scripts

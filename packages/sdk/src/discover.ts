@@ -706,7 +706,7 @@ export async function discoverRespondent(
         const body = JSON.parse(honoursRes.text) as {
           listed?: boolean;
           inGoodStanding?: boolean;
-          entry?: { domain?: string; didWeb?: string | null; agentIds?: string[]; fulfilmentRate?: number } | null;
+          entry?: { domain?: string; didWeb?: string | null; agentIds?: string[]; fulfilmentRate?: number; standingStrength?: string } | null;
           signedAttestation?: SignedDocument<HonoursAttestationDocument> | null;
         };
         const nowTs = now();
@@ -761,6 +761,7 @@ export async function discoverRespondent(
               !body.entry ||
               (body.entry.domain === doc.domain &&
                 body.entry.didWeb === doc.didWeb &&
+                (body.entry.standingStrength === undefined || body.entry.standingStrength === doc.standingStrength) &&
                 Array.isArray(body.entry.agentIds) &&
                 body.entry.agentIds.length === doc.agentIds.length &&
                 body.entry.agentIds.every((id, idx) => id === doc.agentIds[idx]));

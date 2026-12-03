@@ -344,8 +344,8 @@ def verify_dispute_action_target(
     target_uri = proof.get("targetUri")
     if not isinstance(method, str) or not isinstance(target_uri, str):
         return {"ok": False, "reason": "invalid proof method or targetUri"}
-    if _HAS_WS_OR_CTL_RE.search(method) or _HAS_WS_OR_CTL_RE.search(target_uri):
-        return {"ok": False, "reason": "proof method or targetUri contains whitespace or control characters"}
+    if _HAS_WS_OR_CTL_RE.search(method) or _HAS_WS_OR_CTL_RE.search(target_uri) or "\\" in method or "\\" in target_uri:
+        return {"ok": False, "reason": "proof method or targetUri contains whitespace, backslash, or control characters"}
     if method.upper() != "POST":
         return {"ok": False, "reason": f"dispute action proof method must be POST, got {method}"}
 
@@ -360,6 +360,8 @@ def verify_dispute_action_target(
         parsed = urlsplit(target_uri)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             return {"ok": False, "reason": "proof targetUri is not a valid URL"}
+        if parsed.username is not None or parsed.password is not None:
+            return {"ok": False, "reason": "proof targetUri must not contain userinfo"}
         rest = parsed.path + (f"?{parsed.query}" if parsed.query else "") + (f"#{parsed.fragment}" if parsed.fragment else "")
 
     if "#" in rest:
@@ -678,6 +680,11 @@ def verify_document(
     now_ms: Optional[int] = None,
     expected_key_id: Optional[str] = None,
 ) -> bool:
+    """Verify a platform-signed document (`Ed25519Signature2026`) against a single expected signer `did:key`.
+
+    Returns `True` iff the Ed25519 signature, proof format, and optional `expiresAt` / `expected_key_id` checks pass.
+    Does not inspect retired keys (use `verify_document_with_key_history` for key-rotation verification).
+    """
     try:
         if not isinstance(signed, Mapping):
             return False
@@ -759,6 +766,12 @@ def verify_key_history(
     max_age_ms: Optional[int] = None,
     min_updated_at: Optional[int] = None,
 ) -> Dict[str, Any]:
+    """Verify a signed `KeyHistoryDocument` (`/.well-known/key-history.json`).
+
+    Enforces `expected_active_did` pinning (or an unbroken retired-key rotation chain from `expected_active_did` to
+    `activeDid`), signature & expiry checks, optional `max_age_ms` / monotonic `min_updated_at`, and future-timestamp bounds.
+    Returns `{"ok": True, "activeKey": ..., "rotatedFromDid"?: ...}` or `{"ok": False, "reason": ...}`.
+    """
     hist_doc = key_history.get("document") if isinstance(key_history, Mapping) else None
     if not isinstance(hist_doc, Mapping) or hist_doc.get("type") != KEY_HISTORY_TYPE:
         return {"ok": False, "reason": f"key history document type must be {KEY_HISTORY_TYPE}"}
@@ -775,6 +788,11 @@ def verify_key_history(
     updated_at = hist_doc.get("updatedAt")
     if not isinstance(updated_at, int) or isinstance(updated_at, bool) or updated_at <= 0 or updated_at > _MAX_SAFE_INT:
         return {"ok": False, "reason": "invalid key history updatedAt"}
+    if now_ms is not None:
+        if not _is_valid_now_ms(now_ms):
+            return {"ok": False, "reason": "invalid now_ms"}
+        if updated_at > now_ms + MAX_CLOCK_SKEW_SECONDS * 1000:
+            return {"ok": False, "reason": "key history updatedAt is in the future"}
     if min_updated_at is not None:
         if not isinstance(min_updated_at, int) or isinstance(min_updated_at, bool) or min_updated_at <= 0 or min_updated_at > _MAX_SAFE_INT:
             return {"ok": False, "reason": "invalid min_updated_at"}
@@ -791,6 +809,8 @@ def verify_key_history(
     hist_created = hist_proof.get("created") if isinstance(hist_proof, Mapping) else None
     if not isinstance(hist_created, int) or isinstance(hist_created, bool) or hist_created <= 0 or hist_created > _MAX_SAFE_INT:
         return {"ok": False, "reason": "key history requires a v2 proof with created timestamp"}
+    if now_ms is not None and hist_created > now_ms + MAX_CLOCK_SKEW_SECONDS * 1000:
+        return {"ok": False, "reason": "key history proof.created is in the future"}
     if not verify_document(key_history, active_did, now_ms=now_ms, expected_key_id=active_key_id):
         return {"ok": False, "reason": "key history signature is invalid or expired"}
 
@@ -966,6 +986,12 @@ def verify_document_with_key_history(
     max_age_ms: Optional[int] = None,
     min_updated_at: Optional[int] = None,
 ) -> Dict[str, Any]:
+    """Verify a platform-signed document against a signed `KeyHistoryDocument` (`/.well-known/key-history.json`).
+
+    Requires keyword-only `expected_active_did` (out-of-band pinned platform `did:key`). Accepts `active` and `retired`
+    keys within their `[validFrom, validUntil]` window and rejects `revoked` or compromised keys.
+    Returns `{"ok": True, "key": ...}` or `{"ok": False, "reason": ...}`.
+    """
     if not isinstance(expected_active_did, str) or not is_did_key(expected_active_did):
         return {"ok": False, "reason": "expected_active_did is required and must be a valid Ed25519 did:key"}
     verified_hist = verify_key_history(
@@ -1409,6 +1435,8 @@ def verify_clause(
     expected_platform_did: Optional[str] = None,
     expected_platform_base_url: Optional[str] = None,
     key_history: Optional[Mapping[str, Any]] = None,
+    max_age_ms: Optional[int] = None,
+    min_updated_at: Optional[int] = None,
     expected_contract_hash: Optional[str] = None,
     expected_rules_hash: Optional[str] = None,
     accepted_rules_hashes: Optional[Sequence[str]] = None,
@@ -1447,7 +1475,18 @@ def verify_clause(
     if not isinstance(issued_at, int) or isinstance(issued_at, bool) or issued_at <= 0 or issued_at > _MAX_SAFE_INT:
         return {"ok": False, "reason": "clause.issuedAt must be a positive safe integer"}
     if key_history is not None:
-        vh = verify_key_history(key_history, expected_active_did=expected_platform_did, now_ms=now_ms)
+        if not isinstance(expected_platform_did, str) or not is_did_key(expected_platform_did):
+            return {
+                "ok": False,
+                "reason": "expected_platform_did (the out-of-band pinned platform did:key) is required when key_history is provided",
+            }
+        vh = verify_key_history(
+            key_history,
+            expected_active_did=expected_platform_did,
+            now_ms=now_ms,
+            max_age_ms=max_age_ms,
+            min_updated_at=min_updated_at,
+        )
         if not vh.get("ok"):
             return {"ok": False, "reason": f"clause.platform.did key history invalid: {vh.get('reason')}"}
         hist_keys = key_history["document"]["keys"]

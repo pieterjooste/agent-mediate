@@ -415,6 +415,7 @@ export function verifyAgentCardSignature(card: Record<string, unknown>, expected
       if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
       const { protected: prot, signature: sig } = entry as { protected?: unknown; signature?: unknown };
       if (typeof prot !== "string" || typeof sig !== "string") continue;
+      if (prot.length > 4096 || sig.length > 128) continue;
       if (!/^[A-Za-z0-9_-]+$/.test(prot) || !/^[A-Za-z0-9_-]+$/.test(sig)) continue;
       let header: unknown;
       try {

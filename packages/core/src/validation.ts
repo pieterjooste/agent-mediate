@@ -153,9 +153,10 @@ export function validateIssues(issues: Issue[]): void {
       }
       if (
         Math.abs(Math.round(issue.step * 1e6) - issue.step * 1e6) > 1e-9 ||
-        Math.abs(Math.round(issue.min * 1e6) - issue.min * 1e6) > 1e-9
+        Math.abs(Math.round(issue.min * 1e6) - issue.min * 1e6) > 1e-9 ||
+        Math.abs(Math.round(issue.max * 1e6) - issue.max * 1e6) > 1e-9
       ) {
-        fail("INVALID_INPUT", `issue ${issue.id}: fractional min and step must have at most 6 decimal places`);
+        fail("INVALID_INPUT", `issue ${issue.id}: fractional min, max, and step must have at most 6 decimal places`);
       }
     }
     const points = range(issue) / issue.step;

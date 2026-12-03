@@ -5,7 +5,16 @@
  * Every signature covers a domain-separation prefix + canonical JSON, so a
  * signature made for one purpose can never be replayed as another.
  */
-import { canonicalJson, type Mandate } from "@agent-mediate/core";
+import {
+  canonicalJson,
+  type IssueId,
+  type Mandate,
+  type NoticeDelivery,
+  type Package,
+  type Party,
+  type ReasonCode,
+  type SettlementMethod,
+} from "@agent-mediate/core";
 import { didKeyFromEd25519Jwk, didWebFromUrl, ed25519PublicJwkFromDidKey, urlFromDidWeb, type Ed25519PublicJwk } from "./did-web.ts";
 import { isDidKey, signText, verifyText, type AgentKey } from "./identity.ts";
 
@@ -16,8 +25,106 @@ export const KEY_HISTORY_TYPE = "agent-mediate/key-history/v1" as const;
 export const KEY_ROTATION_TYPE = "agent-mediate/key-rotation/v1" as const;
 export const MAX_KEY_ROTATION_HOPS = 8;
 export const HONOURS_ATTESTATION_TYPE = "agent-mediate/honours-attestation/v1" as const;
+export const SETTLEMENT_INSTRUCTION_TYPE = "agent-mediate/settlement-instruction/v1" as const;
+export const UNRESOLVED_CERTIFICATE_TYPE = "agent-mediate/unresolved-certificate/v1" as const;
+export const TRANSPARENCY_CHECKPOINT_TYPE = "agent-mediate/transparency-checkpoint/v1" as const;
 /** Default freshness lifetime of a signed `KeyHistoryDocument` (7 days; the API re-signs every 60 s, `CR3-PROTO-M2`). */
 export const DEFAULT_KEY_HISTORY_TTL_MS = 7 * 86_400_000;
+const MAX_KEY_HISTORY_FUTURE_SKEW_MS = 300_000;
+
+export type SettlementExecutionStatus = "EXECUTION_PENDING" | "HONORED" | "BREACH_REPORTED";
+
+export interface OutcomePartyCommitment {
+  agentId: string;
+  principalId: string;
+  mandateCommitment: string;
+}
+
+export interface UnjoinedOutcomeParty {
+  agentId: string;
+  principalId: null;
+  mandateCommitment: null;
+}
+
+export interface SettlementIssueSummary {
+  id: IssueId;
+  label: string;
+  unit: string;
+  obligor: Party;
+}
+
+/** Platform-signed settlement instruction returned by `GET /v1/disputes/{id}/outcome` when settled (`SDK-1`). */
+export interface SettlementInstructionDocument {
+  type: typeof SETTLEMENT_INSTRUCTION_TYPE;
+  rulesVersion: string;
+  rulesHash: string;
+  environment: string;
+  disputeId: string;
+  parties: {
+    contractHash: string;
+    claimant: OutcomePartyCommitment;
+    respondent: OutcomePartyCommitment;
+  };
+  status: "SETTLED";
+  executionStatus: SettlementExecutionStatus;
+  method: SettlementMethod;
+  terms: Package;
+  termsHash: string;
+  roundsCompleted: number;
+  outcomeHash: string;
+  issues: SettlementIssueSummary[];
+  obligors: Party[];
+  executionDeadline: number;
+  settledAt: number;
+  proposalKeyCommitment: string | null;
+  declaredCommitments?: Partial<Record<Party, string>>;
+  auditRoot: string;
+}
+
+/** Platform-signed unresolved certificate returned by `GET /v1/disputes/{id}/outcome` when unresolved (`SDK-1`). */
+export interface UnresolvedCertificateDocument {
+  type: typeof UNRESOLVED_CERTIFICATE_TYPE;
+  rulesVersion: string;
+  rulesHash: string;
+  environment: string;
+  disputeId: string;
+  parties: {
+    contractHash: string;
+    claimant: OutcomePartyCommitment;
+    respondent: OutcomePartyCommitment | UnjoinedOutcomeParty;
+  };
+  status: "UNRESOLVED";
+  reason: ReasonCode;
+  roundsCompleted: number;
+  participation: {
+    claimant: "ON_TIME" | "MISSED_ROUNDS";
+    respondent: "NO_SHOW" | "UNNOTIFIED" | "ON_TIME" | "MISSED_ROUNDS";
+  };
+  notice?: string;
+  noticeDelivery?: NoticeDelivery;
+  proposalKeyCommitment: string | null;
+  declaredCommitments?: Partial<Record<Party, string>>;
+  outcomeHash: string;
+  auditRoot: string;
+  issuedAt: number;
+}
+
+/** Discriminated union of platform-signed dispute outcome documents (`SDK-1`). */
+export type OutcomeDocument = SettlementInstructionDocument | UnresolvedCertificateDocument;
+
+/** Platform-signed daily RFC 6962 transparency checkpoint document (`GET /v1/transparency/checkpoint`). */
+export interface TransparencyCheckpointDocument {
+  type: typeof TRANSPARENCY_CHECKPOINT_TYPE;
+  rulesVersion: string;
+  rulesHash: string;
+  environment: string;
+  checkpointSeq: number;
+  merkleRoot: string;
+  disputeCount: number;
+  prevCheckpointHash: string;
+  baseAnchorCalldata: string;
+  issuedAt: number;
+}
 
 export interface HonoursAttestationDocument {
   type: typeof HONOURS_ATTESTATION_TYPE;
@@ -100,6 +207,10 @@ export interface VerifyDocumentOptions {
   expectedKeyId?: string;
 }
 
+/**
+ * Sign a platform document under `DOCUMENT_DOMAIN_V2` (`Ed25519Signature2026`).
+ * Uses `Date.now()` for `proof.created` when `opts.created` is omitted; pass `opts.created` explicitly for deterministic tests/replay.
+ */
 export function signDocument<T extends object>(
   document: T,
   platform: AgentKey,
@@ -129,6 +240,14 @@ export function signDocument<T extends object>(
   };
 }
 
+/**
+ * Verify a platform-signed document against a single expected signer `did:key` (`Ed25519Signature2026`).
+ *
+ * @param signed - Signed envelope `{ document, proof }` returned by the platform.
+ * @param expectedSigner - Out-of-band pinned platform `did:key` string (single-key check; does not inspect retired keys).
+ * @param opts - Optional `{ now?: number; expectedKeyId?: string }` for expiry and keyId verification.
+ * @returns `true` if the Ed25519 signature, proof format, and optional `expiresAt` / `expectedKeyId` checks pass; `false` otherwise.
+ */
 export function verifyDocument(
   signed: SignedDocument<object>,
   expectedSigner: string,
@@ -390,15 +509,22 @@ export type VerifiedKeyHistory =
 
 /**
  * Verify a signed `KeyHistoryDocument` (`/.well-known/key-history.json`) (`KEY-1`, `FS-M13`, `CR3-PROTO-M2`, `P1-1`).
+ *
+ * Pass an **options object** `{ expectedActiveDid, now, maxAgeMs, minUpdatedAt }` as the second argument (never a bare `did:key` string).
  * Enforces `document.type === KEY_HISTORY_TYPE`, v2 `created` + `expectedKeyId === activeKeyId`,
  * `expectedActiveDid` pinning (accepting either `activeDid === expectedActiveDid` or an unbroken forward chain of
  * retired-key `agent-mediate/key-rotation/v1` endorsements from `expectedActiveDid` to `activeDid`), signature + expiry
- * check, optional `maxAgeMs` / monotonic `minUpdatedAt` anti-rollback bounds, and an active key entry in `keys`.
+ * check, optional `maxAgeMs` / monotonic `minUpdatedAt` anti-rollback bounds, future-timestamp bounds, and an active key entry in `keys`.
+ *
+ * @returns Discriminated result `{ ok: true, activeKey, rotatedFromDid? } | { ok: false, reason }`.
  */
 export function verifyKeyHistory(
   keyHistory: SignedDocument<KeyHistoryDocument>,
   opts?: { expectedActiveDid?: string; now?: number; maxAgeMs?: number; minUpdatedAt?: number },
 ): VerifiedKeyHistory {
+  if (opts !== undefined && (typeof opts !== "object" || opts === null || Array.isArray(opts))) {
+    return { ok: false, reason: "verifyKeyHistory options must be an object (e.g. { expectedActiveDid })" };
+  }
   if (!keyHistory || typeof keyHistory !== "object" || !keyHistory.document || keyHistory.document.type !== KEY_HISTORY_TYPE) {
     return { ok: false, reason: `key history document type must be ${KEY_HISTORY_TYPE}` };
   }
@@ -417,6 +543,14 @@ export function verifyKeyHistory(
   }
   if (!Number.isSafeInteger(keyHistory.document.updatedAt) || keyHistory.document.updatedAt <= 0) {
     return { ok: false, reason: "invalid key history updatedAt" };
+  }
+  if (opts?.now !== undefined) {
+    if (!Number.isFinite(opts.now) || opts.now <= 0) {
+      return { ok: false, reason: "invalid now timestamp" };
+    }
+    if (keyHistory.document.updatedAt > opts.now + MAX_KEY_HISTORY_FUTURE_SKEW_MS) {
+      return { ok: false, reason: "key history updatedAt is in the future" };
+    }
   }
   if (opts?.minUpdatedAt !== undefined) {
     if (!Number.isSafeInteger(opts.minUpdatedAt) || opts.minUpdatedAt <= 0) {
@@ -439,6 +573,9 @@ export function verifyKeyHistory(
   }
   if (keyHistory.proof?.created === undefined || !Number.isSafeInteger(keyHistory.proof.created) || keyHistory.proof.created <= 0) {
     return { ok: false, reason: "key history requires a v2 proof with created timestamp" };
+  }
+  if (opts?.now !== undefined && keyHistory.proof.created > opts.now + MAX_KEY_HISTORY_FUTURE_SKEW_MS) {
+    return { ok: false, reason: "key history proof.created is in the future" };
   }
   if (
     !verifyDocument(keyHistory, activeDid, {
@@ -592,9 +729,12 @@ export type VerifiedWithKeyHistory =
 
 /**
  * Verify a platform-signed document against a signed `KeyHistoryDocument` (`/.well-known/key-history.json`).
- * - Verifies the `KeyHistoryDocument`'s own signature against `expectedActiveDid` (when pinned) or `activeDid`.
+ * - Requires an options object `{ expectedActiveDid }` pinning the out-of-band platform `did:key` (`CR-CORE-L3`; never a bare string).
+ * - Verifies the `KeyHistoryDocument`'s own signature and rotation chain against `opts.expectedActiveDid`.
  * - Accepts `active` and `retired` keys within their `[validFrom, validUntil]` window.
  * - Rejects `revoked` or compromised keys unconditionally.
+ *
+ * @returns Discriminated result `{ ok: true, key } | { ok: false, reason }`.
  */
 export function verifyDocumentWithKeyHistory(
   signed: SignedDocument<object>,

@@ -17,6 +17,7 @@ from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 RULES_VERSION = "1.4.0"
+MAX_CANONICAL_JSON_DEPTH = 64
 
 
 def _parse_jcs_int(token: str) -> int | float:
@@ -105,7 +106,9 @@ def _format_jcs_number(val: int | float) -> str:
     return sign + digits[0] + "." + digits[1:] + exp_str
 
 
-def canonical_json(value: Any) -> str:
+def canonical_json(value: Any, _depth: int = 0) -> str:
+    if _depth > MAX_CANONICAL_JSON_DEPTH:
+        raise RecursionError(f"canonical_json maximum nesting depth ({MAX_CANONICAL_JSON_DEPTH}) exceeded")
     if value is None:
         return "null"
     if isinstance(value, bool):
@@ -115,11 +118,11 @@ def canonical_json(value: Any) -> str:
     if isinstance(value, str):
         return _escape_jcs_string(value)
     if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
-        return "[" + ",".join(canonical_json(item) for item in value) + "]"
+        return "[" + ",".join(canonical_json(item, _depth + 1) for item in value) + "]"
     if isinstance(value, Mapping):
         # Sort keys by UTF-16 code units (big-endian 16-bit code units compare identically to JS UTF-16 code units)
         items = sorted(((str(k), v) for k, v in value.items()), key=lambda kv: kv[0].encode("utf-16-be", errors="surrogatepass"))
-        return "{" + ",".join(f"{_escape_jcs_string(k)}:{canonical_json(v)}" for k, v in items) + "}"
+        return "{" + ",".join(f"{_escape_jcs_string(k)}:{canonical_json(v, _depth + 1)}" for k, v in items) + "}"
     raise TypeError(f"unsupported type in canonical_json: {type(value).__name__}")
 
 

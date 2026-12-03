@@ -1967,6 +1967,171 @@ class PythonClientAndPayerTests(unittest.TestCase):
         self.assertEqual(acc["status"], "ACCEPTED")
         self.assertIn(f"POST {base}/v1/invites/{token}/accept", seen_urls)
 
+    def test_v026_claimant_public_invite_accepted_unbound_guard_notice_and_standing_strength(self) -> None:
+        import agent_mediate as am
+
+        platform = am.generate_agent_key()
+        claimant = am.generate_agent_key()
+        respondent = am.generate_agent_key()
+        third_party = am.generate_agent_key()
+        base = "https://api.ai-agents-mediation.com"
+        now_ms = 1_760_000_001_000
+
+        # 1. SDK-2: unbound invite accepted by respondent -> claimant & respondent allowed; third party blocked
+        inv_tok = "inv_tok_unbound_v026"
+        inv_url = f"{base}/i/{inv_tok}"
+        unbound_doc = {
+            "type": am.DISPUTE_INVITE_TYPE,
+            "inviteId": "inv_v026_1",
+            "environment": "production",
+            "rulesVersion": am.RULES_VERSION,
+            "claimantId": claimant.did,
+            "respondentId": None,
+            "contractHash": "f" * 64,
+            "feeMode": "FILER_PAYS",
+            "respondentFeeDue": False,
+            "createdAt": now_ms - 1_000,
+            "expiresAt": now_ms + 86_400_000,
+            "acceptEndpoint": f"{base}/v1/invites/{inv_tok}/accept",
+            "inviteEndpoint": f"{base}/v1/invites/inv_v026_1",
+            "llmsTxtUrl": f"{base}/llms.txt",
+            "inviteUrl": inv_url,
+        }
+        signed_inv = am.sign_document(unbound_doc, platform, created_ms=now_ms - 1_000)
+
+        # 2. CR4-21: public notice verification
+        notice_tok = "not_tok_v026"
+        notice_url = f"{base}/n/{notice_tok}"
+        notice_doc = {
+            "type": am.DISPUTE_NOTICE_TYPE,
+            "disputeId": "dsp_v026_1",
+            "environment": "production",
+            "rulesVersion": am.RULES_VERSION,
+            "claimantId": claimant.did,
+            "respondentId": respondent.did,
+            "contractHash": "f" * 64,
+            "feeMode": "FILER_PAYS",
+            "respondentFeeDue": False,
+            "joinEndpoint": f"{base}/v1/disputes/dsp_v026_1/join",
+            "disputeEndpoint": f"{base}/v1/disputes/dsp_v026_1",
+            "llmsTxtUrl": f"{base}/llms.txt",
+            "noticeUrl": notice_url,
+        }
+        signed_notice = am.sign_document(notice_doc, platform, created_ms=now_ms - 1_000)
+
+        # 3. CR4-07: Honours standingStrength mismatch rejected
+        att_doc = {
+            "type": am.HONOURS_ATTESTATION_TYPE,
+            "rulesVersion": am.RULES_VERSION,
+            "rulesHash": am.RULES_HASH,
+            "environment": "production",
+            "domain": "vendor.example",
+            "didWeb": "did:web:vendor.example",
+            "agentIds": [respondent.did],
+            "memberSince": now_ms - 10_000_000,
+            "verifiedAt": now_ms - 5_000_000,
+            "qualifiedHonoredCount": 3,
+            "totalHonoredObligations": 3,
+            "confirmedByCounterpartyCount": 3,
+            "distinctCounterparties": 3,
+            "verifiedDomainCounterparties": 0,
+            "curedLateCount": 0,
+            "fulfilmentRate": 1,
+            "standingStrength": "basic",
+            "lastHonoredAt": now_ms - 1_000,
+            "issuedAt": now_ms - 500,
+        }
+        signed_att = am.sign_document(att_doc, platform, created_ms=now_ms - 500, expires_at_ms=now_ms + 24 * 3_600_000 - 500)
+
+        def fake_transport(method: str, url: str, headers: dict[str, str], body: bytes) -> HttpResponse:
+            if method == "GET" and url == f"{inv_url}?format=json":
+                return HttpResponse(
+                    200,
+                    {"content-type": "application/json"},
+                    json.dumps(
+                        {
+                            "inviteId": unbound_doc["inviteId"],
+                            "status": "ACCEPTED",
+                            "claimantId": claimant.did,
+                            "respondentId": respondent.did,
+                            "contractHash": unbound_doc["contractHash"],
+                            "expiresAt": unbound_doc["expiresAt"],
+                            "inviteUrl": inv_url,
+                            "environment": "production",
+                            "platformDid": platform.did,
+                            "onboarding": {
+                                "acceptEndpoint": unbound_doc["acceptEndpoint"],
+                                "inviteEndpoint": unbound_doc["inviteEndpoint"],
+                                "llmsTxtUrl": unbound_doc["llmsTxtUrl"],
+                            },
+                            "signedInvite": signed_inv,
+                        }
+                    ),
+                )
+            if method == "GET" and url == f"{notice_url}?format=json":
+                return HttpResponse(
+                    200,
+                    {"content-type": "application/json"},
+                    json.dumps(
+                        {
+                            "disputeId": notice_doc["disputeId"],
+                            "status": "AWAITING_RESPONDENT",
+                            "claimantId": claimant.did,
+                            "respondentId": respondent.did,
+                            "contractHash": notice_doc["contractHash"],
+                            "noticeUrl": notice_url,
+                            "environment": "production",
+                            "platformDid": platform.did,
+                            "onboarding": {
+                                "joinEndpoint": notice_doc["joinEndpoint"],
+                                "disputeEndpoint": notice_doc["disputeEndpoint"],
+                                "llmsTxtUrl": notice_doc["llmsTxtUrl"],
+                            },
+                            "signedNotice": signed_notice,
+                        }
+                    ),
+                )
+            if method == "GET" and url == f"{base}/v1/honours/vendor.example":
+                tampered_entry = {**att_doc, "standingStrength": "domain-corroborated"}
+                return HttpResponse(
+                    200,
+                    {"content-type": "application/json"},
+                    json.dumps(
+                        {
+                            "listed": True,
+                            "subject": "vendor.example",
+                            "entry": tampered_entry,
+                            "signedAttestation": signed_att,
+                        }
+                    ),
+                )
+            return HttpResponse(404, {}, "{}")
+
+        mk = lambda k: am.AgentMediateClient(
+            base_url=base,
+            agent_key=k,
+            platform_did=platform.did,
+            expected_environment="production",
+            transport=fake_transport,
+            now_ms=lambda: now_ms,
+        )
+        self.assertEqual(mk(claimant).get_public_invite(inv_url)["inviteId"], "inv_v026_1")
+        self.assertEqual(mk(respondent).get_public_invite(inv_url)["respondentId"], respondent.did)
+        with self.assertRaises(am.AgentMediateError) as third_ctx:
+            mk(third_party).get_public_invite(inv_url)
+        self.assertEqual(third_ctx.exception.code, "INVITE_MISMATCH")
+        self.assertEqual(mk(third_party).get_public_invite(inv_url, allow_third_party=True)["inviteId"], "inv_v026_1")
+
+        self.assertEqual(mk(respondent).get_public_notice(notice_url)["disputeId"], "dsp_v026_1")
+        self.assertEqual(mk(claimant).get_public_notice(notice_url)["disputeId"], "dsp_v026_1")
+        with self.assertRaises(am.AgentMediateError) as n_ctx:
+            mk(third_party).get_public_notice(notice_url)
+        self.assertEqual(n_ctx.exception.code, "NOTICE_MISMATCH")
+
+        with self.assertRaises(am.AgentMediateError) as h_ctx:
+            mk(claimant).check_honours("vendor.example")
+        self.assertEqual(h_ctx.exception.code, "HONOURS_MISMATCH")
+
 
 if __name__ == "__main__":
     unittest.main()

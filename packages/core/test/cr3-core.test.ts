@@ -2,10 +2,14 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   apply,
+  canonicalJson,
+  compactViewFor,
   extendDeadlines,
   issuesHash,
+  MAX_CANONICAL_JSON_DEPTH,
   RULES_HASH,
   RULES_VERSION,
+  validateIssues,
   verifyAuditChain,
   viewFor,
 } from "../src/index.ts";
@@ -231,5 +235,69 @@ describe("CR3 core state-machine & audit-chain invariants", () => {
         scope: { contractHash: CONTRACT, counterpartyId: RESPONDENT },
       }),
     });
+  });
+
+  it("CR4-04, CR4-19 & CR4-20: nextActions proofReplaced/1D mandate escalation, post-bargaining view cleanliness, 6-decimal issue.max, and canonicalJson depth limit", () => {
+    // 1. CR4-04: 1-issue disjoint mandates surface update_mandate from Round 2+; post-bargaining views clear openProposal/yourCurrentSubmission
+    const h = new Harness({
+      claimantBounds: { refundUsd: { min: 700, max: 1000 } },
+      respondentBounds: { refundUsd: { min: 0, max: 300 } },
+    });
+    h.toBargaining();
+    h.round({ offer: { refundUsd: 800 }, private: single(750) }, { offer: { refundUsd: 200 }, private: single(250) });
+    const r2ClaimantView = viewFor(h.state, "claimant");
+    assert.equal(r2ClaimantView.status, "BARGAINING");
+    assert.ok(r2ClaimantView.nextActions.includes("update_mandate"), "Round 2+ 1D disjoint claimant should see update_mandate");
+
+    // Widen both mandates, cross offers to settle, and verify EXECUTION_PENDING view & proofReplaced loop/re-contest
+    h.send({
+      type: "UPDATE_MANDATE",
+      actor: "claimant",
+      mandate: mandate(CLAIMANT, { refundUsd: { min: 400, max: 1000 } }, T0 + 30 * DAY, T0 + 10_000),
+    });
+    h.send({
+      type: "UPDATE_MANDATE",
+      actor: "respondent",
+      mandate: mandate(RESPONDENT, { refundUsd: { min: 0, max: 600 } }, T0 + 30 * DAY, T0 + 10_000),
+    });
+    h.round({ offer: { refundUsd: 500 }, response: "reject" }, { offer: { refundUsd: 500 }, response: "reject" });
+    assert.equal(h.state.status, "EXECUTION_PENDING");
+
+    // CR4-19: settled view clears bargaining openProposal/yourCurrentSubmission/proposalWithinYourMandate
+    const cExecView = viewFor(h.state, "claimant");
+    assert.equal(cExecView.bargaining?.openProposal, null);
+    assert.equal(cExecView.bargaining?.yourCurrentSubmission, null);
+    assert.equal(cExecView.proposalWithinYourMandate, null);
+    const cCompact = compactViewFor(h.state, "claimant");
+    assert.equal(cCompact.bargaining, undefined);
+
+    // CR4-04: obligee awaiting initial proof gets wait_for_change first (no waitForTurn busy-spin)
+    assert.equal(cExecView.nextActions[0], "wait_for_change");
+
+    // Respondent submits proof -> claimant contests -> respondent replaces proof -> proofReplaced stops loop & allows re-contest
+    h.send({ type: "SUBMIT_EXECUTION_PROOF", actor: "respondent", reference: "tx-1" });
+    h.send({ type: "CONTEST_EXECUTION", actor: "claimant", reason: "wrong amount" });
+    assert.ok(viewFor(h.state, "respondent").nextActions.includes("submit_execution_proof"));
+    h.send({ type: "SUBMIT_EXECUTION_PROOF", actor: "respondent", reference: "tx-2" });
+    assert.equal(h.state.execution?.contested?.respondent?.proofReplaced, true);
+    assert.equal(
+      viewFor(h.state, "respondent").nextActions.includes("submit_execution_proof"),
+      false,
+      "replaced contested proof must not loop submit_execution_proof",
+    );
+    // Claimant can re-contest the replacement proof
+    h.send({ type: "CONTEST_EXECUTION", actor: "claimant", reason: "still short" });
+    assert.notEqual(h.state.execution?.contested?.respondent?.proofReplaced, true);
+
+    // 2. CR4-19: issue.max precision > 6 decimals rejected
+    assert.throws(
+      () => validateIssues([{ ...REFUND, min: 0, max: 100.0000001, step: 0.000001 }]),
+      /decimal|precision|INVALID_INPUT/i,
+    );
+
+    // 3. CR4-20: canonicalJson enforces MAX_CANONICAL_JSON_DEPTH
+    let deep: unknown = 1;
+    for (let i = 0; i <= MAX_CANONICAL_JSON_DEPTH + 2; i++) deep = { a: deep };
+    assert.throws(() => canonicalJson(deep), /depth/i);
   });
 });

@@ -12,6 +12,7 @@ import {
   CONFIG_LIMITS,
   contractHash,
   isOnGrid,
+  normalizeBaseUrl,
   RULES_HASH,
   RULES_VERSION,
   validateIssues,
@@ -265,6 +266,21 @@ export function partyContactProblem(contact: unknown, label: string): string | n
   return null;
 }
 
+function normalizePlatformBaseUrlStrict(raw: string): string | null {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > 2048 || !isValidHttpUrl(raw)) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.search !== "" || parsed.hash !== "" || parsed.username !== "" || parsed.password !== "") return null;
+    return normalizeBaseUrl(raw);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Build an unsigned `DisputeClause` (`agent-mediate/clause/v1`).
+ * Uses `Date.now()` for `issuedAt` when `input.issuedAt` is omitted; pass `input.issuedAt` explicitly for deterministic tests/replay.
+ */
 export function buildClause(input: BuildClauseInput): DisputeClause {
   const hash =
     input.contractHash !== undefined
@@ -274,10 +290,13 @@ export function buildClause(input: BuildClauseInput): DisputeClause {
         : "";
   if (!SHA256_HEX.test(hash)) throw new Error("provide contract or a 64-char lowercase hex contractHash");
   if (!isDidKey(input.platformDid)) throw new Error("platformDid must be a valid Ed25519 did:key");
+  let normalizedPlatformBaseUrl: string | undefined;
   if (input.platformBaseUrl !== undefined) {
-    if (typeof input.platformBaseUrl !== "string" || !isValidHttpUrl(input.platformBaseUrl.replace(/\/+$/, ""))) {
-      throw new Error("platformBaseUrl must be a valid HTTP(S) URL");
+    const norm = normalizePlatformBaseUrlStrict(input.platformBaseUrl);
+    if (!norm) {
+      throw new Error("platformBaseUrl must be a valid HTTP(S) URL without query, fragment, or userinfo");
     }
+    normalizedPlatformBaseUrl = norm;
   }
   const [a, b] = input.parties;
   if (!isPlainRecord(a) || !isPlainRecord(b) || !isDidKey(a.agentId) || !isDidKey(b.agentId)) {
@@ -361,7 +380,7 @@ export function buildClause(input: BuildClauseInput): DisputeClause {
     contractHash: hash,
     platform: {
       did: input.platformDid,
-      ...(input.platformBaseUrl ? { baseUrl: input.platformBaseUrl.replace(/\/+$/, "") } : {}),
+      ...(normalizedPlatformBaseUrl ? { baseUrl: normalizedPlatformBaseUrl } : {}),
       rulesVersion,
       ...(rulesHash !== undefined ? { rulesHash } : {}),
     },
@@ -414,6 +433,10 @@ export interface VerifyClauseOptions {
   expectedPlatformDid?: string;
   expectedPlatformBaseUrl?: string;
   keyHistory?: SignedDocument<KeyHistoryDocument>;
+  /** Optional maximum age in ms enforced on `keyHistory` when `keyHistory` and `now` are provided. */
+  maxAgeMs?: number;
+  /** Optional monotonic minimum `updatedAt` enforced on `keyHistory` when `keyHistory` is provided. */
+  minUpdatedAt?: number;
   expectedContractHash?: string;
   expectedRulesHash?: string;
   /** Optional list of additional accepted rules hashes (e.g. legacy `HISTORICAL_RULES_HASHES` during upgrades). */
@@ -513,13 +536,13 @@ export function verifyClause(clause: DisputeClause, opts: VerifyClauseOptions = 
     return { ok: false, reason: "clause.platform.rulesVersion must be a non-empty string" };
   }
   if (clause.platform.baseUrl !== undefined) {
-    if (typeof clause.platform.baseUrl !== "string" || clause.platform.baseUrl.length > 2048 || !isValidHttpUrl(clause.platform.baseUrl)) {
+    const normClauseUrl = normalizePlatformBaseUrlStrict(clause.platform.baseUrl);
+    if (!normClauseUrl) {
       return { ok: false, reason: "clause.platform.baseUrl must be a valid HTTP(S) URL" };
     }
     if (opts.expectedPlatformBaseUrl !== undefined) {
-      const normClauseUrl = clause.platform.baseUrl.replace(/\/+$/, "");
-      const normExpectedUrl = opts.expectedPlatformBaseUrl.replace(/\/+$/, "");
-      if (normClauseUrl !== normExpectedUrl) {
+      const normExpectedUrl = normalizePlatformBaseUrlStrict(opts.expectedPlatformBaseUrl);
+      if (!normExpectedUrl || normClauseUrl !== normExpectedUrl) {
         return { ok: false, reason: "clause.platform.baseUrl does not match this platform" };
       }
     }
@@ -528,9 +551,17 @@ export function verifyClause(clause: DisputeClause, opts: VerifyClauseOptions = 
     return { ok: false, reason: "clause.issuedAt must be a positive integer" };
   }
   if (opts.keyHistory !== undefined) {
+    if (typeof opts.expectedPlatformDid !== "string" || !isDidKey(opts.expectedPlatformDid)) {
+      return {
+        ok: false,
+        reason: "expectedPlatformDid (the out-of-band pinned platform did:key) is required when keyHistory is provided",
+      };
+    }
     const vh = verifyKeyHistory(opts.keyHistory, {
-      ...(opts.expectedPlatformDid !== undefined ? { expectedActiveDid: opts.expectedPlatformDid } : {}),
+      expectedActiveDid: opts.expectedPlatformDid,
       ...(opts.now !== undefined ? { now: opts.now } : {}),
+      ...(opts.maxAgeMs !== undefined ? { maxAgeMs: opts.maxAgeMs } : {}),
+      ...(opts.minUpdatedAt !== undefined ? { minUpdatedAt: opts.minUpdatedAt } : {}),
     });
     if (!vh.ok) {
       return { ok: false, reason: `clause.platform.did key history invalid: ${vh.reason}` };

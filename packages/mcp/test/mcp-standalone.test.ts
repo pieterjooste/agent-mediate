@@ -11,11 +11,13 @@ import {
   createMcpServer,
   markDisputeResponse,
   markOutcome,
+  MCP_VERSION,
   paidToolIdempotencyKey,
   pickMandate,
   unwrapUntrusted,
   validateConfiguredMandates,
 } from "../src/index.ts";
+import { MCP_CLI_VERSION } from "../src/cli.ts";
 
 describe("MCP standalone server & helper verification (zero server-app imports)", () => {
   it("instantiates createMcpServer, enforces mandate validation/selection, unwraps untrusted envelopes, and validates server.json", () => {
@@ -74,12 +76,138 @@ describe("MCP standalone server & helper verification (zero server-app imports)"
     );
     assert.equal(k1, k2);
 
-    // MCP Registry server.json version parity with package.json
+    // MCP Registry server.json + runtime version constant parity with package.json (CR4-08)
     const pkgJson = JSON.parse(readFileSync(resolve(import.meta.dirname, "../package.json"), "utf8"));
     const serverJson = JSON.parse(readFileSync(resolve(import.meta.dirname, "../server.json"), "utf8"));
     assert.equal(serverJson.name, pkgJson.mcpName);
     assert.equal(serverJson.version, pkgJson.version);
     assert.equal(serverJson.packages[0].version, pkgJson.version);
+    assert.equal(MCP_VERSION, pkgJson.version);
+    assert.equal(MCP_CLI_VERSION, pkgJson.version);
+  });
+
+  it("CR4-25 & CR4-21: registers all 37 MCP tools with explicit 4-boolean annotations plus local MCP resources and prompts", async () => {
+    const agentKey = generateAgentKey();
+    const platformKey = generateAgentKey();
+    const sdk = new AgentMediateClient({
+      baseUrl: "https://api.ai-agents-mediation.com",
+      agentKey,
+      platformDid: platformKey.did,
+      expectedRulesHash: RULES_HASH,
+      fetch: async () => new Response("{}", { status: 200 }),
+    });
+    const server = createMcpServer(sdk, { expectedRulesHash: RULES_HASH });
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    const mcpClient = new Client({ name: "annotations-sweep", version: "1.0.0" });
+    await Promise.all([mcpClient.connect(clientSide), server.connect(serverSide)]);
+
+    type ToolHints = {
+      readOnlyHint: boolean;
+      destructiveHint: boolean;
+      idempotentHint: boolean;
+      openWorldHint: boolean;
+    };
+    const EXPECTED_TOOL_ANNOTATIONS: Record<string, ToolHints> = {
+      // Pure local/offline crypto helper
+      compute_contract_hash: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      // Network read-only tools
+      whoami: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      get_notifications: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      check_honours: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      list_honours_roll: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      get_my_honours: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      verify_dispute_clause: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      discover_respondent: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      get_mediation_invite: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      get_dispute_notice: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      list_my_disputes: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      get_dispute: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      list_events: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      wait_for_change: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      verify_audit: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      get_dispute_signatures: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      get_outcome: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      // Read-only on server, non-idempotent local clause signing (fresh timestamp/signature)
+      sign_dispute_clause: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      // Non-destructive state transitions / settings
+      register_notifications: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      send_mediation_invite: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      accept_mediation_invite: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      join_dispute: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      submit_evidence: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      reject_issues: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      submit_execution_proof: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      // Irreversible, permanent-binding, fee-charging, or binding-commitment state transitions
+      update_my_honours: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+      file_dispute: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      close_evidence: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+      confirm_issues: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+      update_mandate: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      submit_offer: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      submit_final_offer: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      respond_improvement: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+      confirm_execution: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+      contest_execution: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      acknowledge_cure: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+      withdraw: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+    };
+
+    try {
+      const { tools } = await mcpClient.listTools();
+      const actualNames = tools.map((t) => t.name).sort();
+      const expectedNames = Object.keys(EXPECTED_TOOL_ANNOTATIONS).sort();
+      assert.equal(tools.length, 37, `expected 37 registered MCP tools, got ${tools.length}`);
+      assert.deepEqual(actualNames, expectedNames, "complete registered MCP tool inventory must match expected list");
+
+      for (const tool of tools) {
+        const ann = tool.annotations as Partial<ToolHints> | undefined;
+        assert.ok(ann, `tool '${tool.name}' must define explicit annotations`);
+        for (const key of ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] as const) {
+          assert.equal(
+            typeof ann[key],
+            "boolean",
+            `tool '${tool.name}' must define explicit boolean annotations.${key}`,
+          );
+        }
+        assert.deepEqual(
+          {
+            readOnlyHint: ann.readOnlyHint,
+            destructiveHint: ann.destructiveHint,
+            idempotentHint: ann.idempotentHint,
+            openWorldHint: ann.openWorldHint,
+          },
+          EXPECTED_TOOL_ANNOTATIONS[tool.name],
+          `tool '${tool.name}' annotations must truthfully match handler behavior`,
+        );
+      }
+
+      // Built-in zero-network MCP resources
+      const { resources } = await mcpClient.listResources();
+      assert.deepEqual(
+        resources.map((r) => r.uri).sort(),
+        ["agent-mediate://agent/identity", "agent-mediate://guide/workflow"],
+      );
+      const idRes = await mcpClient.readResource({ uri: "agent-mediate://agent/identity" });
+      const idText = (idRes.contents[0] as { text?: string })?.text ?? "";
+      const idDoc = JSON.parse(idText) as { did: string; rulesHash: string; mcpVersion: string };
+      assert.equal(idDoc.did, agentKey.did);
+      assert.equal(idDoc.rulesHash, RULES_HASH);
+      assert.equal(idDoc.mcpVersion, MCP_VERSION);
+
+      const guideRes = await mcpClient.readResource({ uri: "agent-mediate://guide/workflow" });
+      assert.match((guideRes.contents[0] as { text?: string })?.text ?? "", /Principal intake/i);
+
+      // Built-in MCP prompts
+      const { prompts } = await mcpClient.listPrompts();
+      assert.deepEqual(
+        prompts.map((p) => p.name).sort(),
+        ["file-dispute", "practice-mediation", "respond-to-invite"],
+      );
+      const practicePrompt = await mcpClient.getPrompt({ name: "practice-mediation", arguments: {} });
+      assert.ok(practicePrompt.messages.length >= 1);
+    } finally {
+      await mcpClient.close();
+    }
   });
 
   it("executes the cross-language Python buyer + @agent-mediate/mcp vendor E2E demo offline", () => {

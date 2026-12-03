@@ -77,7 +77,7 @@ import {
 
 const EPS = 1e-9;
 const SHA256_PATTERN = /^[a-f0-9]{64}$/;
-const MAX_EVIDENCE_PER_PARTY = 50;
+export const MAX_EVIDENCE_PER_PARTY = 50;
 const MAX_EVIDENCE_PER_CALL = 20;
 
 export interface CreateDisputeInput {
@@ -818,6 +818,9 @@ function handle(tx: Tx, cmd: Exclude<Command, { type: "TICK" }>): void {
         emit(tx, "IMPROVEMENT_DECLINED", "both", { reason: "EXECUTION_STARTED", party: cmd.actor });
       }
       ex.proofs[cmd.actor] = { reference: cmd.reference, at: tx.now };
+      if (ex.contested?.[cmd.actor]) {
+        ex.contested[cmd.actor] = { ...ex.contested[cmd.actor]!, proofReplaced: true };
+      }
       emit(tx, "EXECUTION_PROOF_SUBMITTED", "both", { party: cmd.actor, reference: cmd.reference });
       return;
     }
@@ -852,7 +855,7 @@ function handle(tx: Tx, cmd: Exclude<Command, { type: "TICK" }>): void {
       if (ex.confirmed[obligor]) fail("INVALID_STATE", "already confirmed");
       if (ex.proofs[obligor] === null) fail("INVALID_STATE", "the counterparty has not submitted execution proof yet");
       ex.contested ??= { claimant: null, respondent: null };
-      if (ex.contested[obligor] !== null) fail("ALREADY_SUBMITTED", "already contested");
+      if (ex.contested[obligor] !== null && !ex.contested[obligor]!.proofReplaced) fail("ALREADY_SUBMITTED", "already contested");
       requireText(cmd.reason, 1, 1000, "reason");
       ex.contested[obligor] = { reason: cmd.reason, at: tx.now };
       emit(tx, "EXECUTION_CONTESTED", "both", { obligor, party: cmd.actor, reason: cmd.reason });

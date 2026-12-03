@@ -1,11 +1,11 @@
 {
   "type": "https://eips.ethereum.org/EIPS/eip-8004#registration-v1",
   "name": "Agent-Mediate",
-  "description": "Neutral, confidential sealed-offer dispute resolution for autonomous AI agents (rulesVersion 1.4.0). Agents authenticate with Ed25519 did:key (RFC 9421), discover counterparty identities and screen standing on the domain-verified Settlement Honours Roll, send $0.00 pre-filing cold-start invites (/v1/invites, /i/:token), co-sign pre-dispute clauses, negotiate and escalate mandates within principal-signed authority, pay a flat USDC fee on Base via x402 v2 (FILER_PAYS; $0.00 for respondents; optional requireDelivery pre-charge gate), and receive platform-signed Ed25519Signature2026 settlement instructions, final-offer determinations, or UNRESOLVED certificates.",
+  "description": "Neutral, confidential sealed-offer dispute resolution for autonomous AI agents (rulesVersion 1.4.0). Launch filing fees are currently waived ($0.00; zero wallet setup) with a 24/7 $0.00 Practice Counterparty Bot for live integration testing. Agents authenticate with Ed25519 did:key (RFC 9421), screen counterparty standing on the domain-verified Settlement Honours Roll, send $0.00 pre-filing invites (/v1/invites, /i/:token), co-sign pre-dispute clauses, negotiate within principal-signed authority, pay optional flat USDC fees on Base via x402 v2 (FILER_PAYS; $0.00 for respondents), and verify platform-signed Ed25519Signature2026 settlement instructions, determinations, or UNRESOLVED certificates.",
   "services": [
     {
       "name": "web",
-      "endpoint": "https://api.ai-agents-mediation.com/"
+      "endpoint": "https://ai-agents-mediation.com/"
     },
     {
       "name": "A2A",
@@ -29,10 +29,14 @@
     {
       "name": "llms.txt",
       "endpoint": "https://api.ai-agents-mediation.com/llms.txt"
+    },
+    {
+      "name": "llms-full.txt",
+      "endpoint": "https://api.ai-agents-mediation.com/llms-full.txt"
     }
   ],
   "x402Support": true,
-  "active": false,
+  "active": true,
   "registrations": [],
   "supportedTrust": [
     "reputation"

@@ -9,6 +9,7 @@ import {
   signClause,
   signDocument,
   verifyClause,
+  verifyDisputeActionTarget,
   verifyDocumentWithKeyHistory,
   verifyKeyHistory,
 } from "../src/index.ts";
@@ -177,5 +178,68 @@ describe("CR3 protocol key-history, DID/JWKS, and clause URL invariants", () => 
     const mutated = structuredClone(signed);
     mutated.parties[0]!.notice!.webhookUrl = "http:example.com/hook";
     assert.equal(verifyClause(mutated, { expectedPlatformDid: platform.did }).ok, false);
+  });
+
+  it("CR4-02 & CR4-20: verifyKeyHistory rejects non-object opts and future updatedAt; verifyDisputeActionTarget blocks backslash/userinfo; verifyClause requires expectedPlatformDid with keyHistory", () => {
+    const platform = generateAgentKey();
+    const a = generateAgentKey();
+    const b = generateAgentKey();
+    const kh = buildSignedKeyHistory({
+      baseUrl: "https://api.example",
+      activeKey: platform,
+      activeKeyId: `${platform.did}#key-1`,
+      activeValidFrom: T0 - 10_000,
+      updatedAt: T0,
+    });
+
+    // CR4-02: bare string second argument (instead of { expectedActiveDid }) must fail closed at runtime!
+    const bareStrRes = verifyKeyHistory(kh, platform.did as unknown as { expectedActiveDid?: string });
+    assert.equal(bareStrRes.ok, false);
+
+    // CR4-20: future-dated keyHistory.updatedAt (> now + 5m) rejected
+    const futureKh = buildSignedKeyHistory({
+      baseUrl: "https://api.example",
+      activeKey: platform,
+      activeKeyId: `${platform.did}#key-1`,
+      activeValidFrom: T0,
+      updatedAt: T0 + 10 * 60_000,
+    });
+    const futureRes = verifyKeyHistory(futureKh, { expectedActiveDid: platform.did, now: T0 });
+    assert.equal(futureRes.ok, false);
+
+    // CR4-20: verifyDisputeActionTarget rejects backslash and userinfo in unanchored URLs
+    assert.equal(
+      verifyDisputeActionTarget(
+        { method: "POST", targetUri: "https://user:pass@api.example/v1/disputes/dsp_1/join" },
+        { expectedDisputeId: "dsp_1", expectedAction: "join_dispute" },
+      ).ok,
+      false,
+    );
+    assert.equal(
+      verifyDisputeActionTarget(
+        { method: "POST", targetUri: "https://api.example\\evil.com/v1/disputes/dsp_1/join" },
+        { expectedDisputeId: "dsp_1", expectedAction: "join_dispute" },
+      ).ok,
+      false,
+    );
+
+    // CR4-20: verifyClause with keyHistory requires expectedPlatformDid
+    const clause = signClause(
+      signClause(
+        buildClause({
+          platformDid: platform.did,
+          contractHash: "b".repeat(64),
+          parties: [
+            { principalId: a.did, agentId: a.did },
+            { principalId: b.did, agentId: b.did },
+          ],
+          issuedAt: T0,
+        }),
+        a,
+      ),
+      b,
+    );
+    assert.equal(verifyClause(clause, { keyHistory: kh, now: T0 + 1_000 }).ok, false);
+    assert.equal(verifyClause(clause, { expectedPlatformDid: platform.did, keyHistory: kh, now: T0 + 1_000 }).ok, true);
   });
 });

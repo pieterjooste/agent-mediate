@@ -10,7 +10,7 @@
  */
 import { canonicalJson, RULES_VERSION, sha256Hex } from "./canonical.ts";
 import { gapBucket, other, ownEntry, utility } from "./mechanism.ts";
-import { nextDeadline, partyProposal } from "./machine.ts";
+import { MAX_EVIDENCE_PER_PARTY, nextDeadline, partyProposal } from "./machine.ts";
 import { MAX_MANDATE_UPDATES, withinMandate } from "./validation.ts";
 import {
   computeOutcomeHash,
@@ -110,10 +110,10 @@ export interface PartyView {
       response: ProposalResponse | null;
     }>;
   } | null;
-  determination: { deadline: number; triggeredBy: string; yourFinalOffer: Package | null } | null;
+  determination: { deadline: number; triggeredBy: "STALLED" | "NO_OVERLAP_AT_CAP"; yourFinalOffer: Package | null } | null;
   outcome:
     | { kind: "SETTLED"; method: SettlementMethod; terms: Package; at: number; roundsCompleted: number }
-    | { kind: "UNRESOLVED"; reason: ReasonCode; at: number; roundsCompleted: number; gapBucket?: string }
+    | { kind: "UNRESOLVED"; reason: ReasonCode; at: number; roundsCompleted: number; gapBucket?: "<10%" | "10-25%" | "25-50%" | ">50%" }
     | null;
   execution: ExecutionState | null;
   noticeDelivery: NoticeDelivery | null;
@@ -261,7 +261,7 @@ function buildPartyView(state: DisputeState, party: Party, opts?: ViewOptions): 
   const b = state.bargaining;
   const a = state.determination;
   const o = state.outcome;
-  const openProp = b ? partyProposal(b.proposal, party) : null;
+  const openProp = state.status === "BARGAINING" && b ? partyProposal(b.proposal, party) : null;
   const myPriv = b?.private[party] ?? null;
   const proposalWithinYourMandate =
     openProp !== null && me !== null && state.issues !== null && state.issues.every((i) => Object.prototype.hasOwnProperty.call(me.mandate.bounds, i.id))
@@ -351,7 +351,7 @@ function buildPartyView(state: DisputeState, party: Party, opts?: ViewOptions): 
         openProposal: openProp,
         proposalWithinYourMandate,
         proposalMeetsYourWalkaway,
-        yourCurrentSubmission: b.submissions[party],
+        yourCurrentSubmission: state.status === "BARGAINING" ? b.submissions[party] : null,
         yourPrivate: myPriv,
         yourDeclaredVerification,
         yourHistory: b.history.map((h) => ({
@@ -425,8 +425,11 @@ export function nextActionsFor(state: DisputeState, party: Party): string[] {
   switch (state.status) {
     case "AWAITING_RESPONDENT":
       return party === "respondent" ? ["join_dispute"] : ["wait_for_change", "withdraw"];
-    case "EVIDENCE":
-      return state.evidenceClosed[party] ? ["wait_for_change"] : ["submit_evidence", "close_evidence"];
+    case "EVIDENCE": {
+      if (state.evidenceClosed[party]) return ["wait_for_change"];
+      const myEvidenceCount = state.evidence.filter((e) => e.submittedBy === party).length;
+      return myEvidenceCount >= MAX_EVIDENCE_PER_PARTY ? ["close_evidence"] : ["submit_evidence", "close_evidence"];
+    }
     case "ISSUE_CONFIRMATION":
       if (!state.issueNegotiation.proposed) return ["wait_for_change"];
       return state.issueNegotiation.confirmed[party] ? ["wait_for_change"] : ["confirm_issues", "reject_issues"];
@@ -434,12 +437,30 @@ export function nextActionsFor(state: DisputeState, party: Party): string[] {
       if (state.bargaining?.submissions[party]) return ["wait_for_change"];
       const me = state.parties[party];
       const openProp = state.bargaining ? partyProposal(state.bargaining.proposal, party) : null;
-      const canEscalateMandate =
-        openProp !== null &&
-        me !== null &&
-        state.issues !== null &&
-        !withinMandate(state.issues, me.mandate, openProp.terms) &&
-        (me.mandateUpdates ?? 0) < MAX_MANDATE_UPDATES;
+      const canUpdateMore = me !== null && state.issues !== null && (me.mandateUpdates ?? 0) < MAX_MANDATE_UPDATES;
+      let canEscalateMandate = false;
+      if (canUpdateMore) {
+        if (openProp !== null && !withinMandate(state.issues!, me!.mandate, openProp.terms)) {
+          canEscalateMandate = true;
+        } else if ((state.bargaining?.round ?? 1) >= 2 && state.issues!.length === 1) {
+          // Viewer-only (secret-independent) 1D escalation trigger (CR4-04): under D75 reflected stand-ins in
+          // 1-issue non-overlapping mandates stay inside viewer's own bounds, so surface update_mandate whenever
+          // viewer's own mandate bound has not yet reached the counterparty's preferred grid extreme.
+          const issue = state.issues![0]!;
+          const bnd = me!.mandate.bounds[issue.id];
+          if (bnd) {
+            const canConcedeFurther =
+              party === "claimant"
+                ? issue.claimantPrefers === "higher"
+                  ? bnd.min > issue.min + 1e-9
+                  : bnd.max < issue.max - 1e-9
+                : issue.claimantPrefers === "higher"
+                  ? bnd.max < issue.max - 1e-9
+                  : bnd.min > issue.min + 1e-9;
+            if (canConcedeFurther) canEscalateMandate = true;
+          }
+        }
+      }
       return canEscalateMandate ? ["submit_offer", "update_mandate"] : ["submit_offer"];
     }
     case "DETERMINATION": {
@@ -452,17 +473,29 @@ export function nextActionsFor(state: DisputeState, party: Party): string[] {
     case "EXECUTION_PENDING": {
       const ex = state.execution!;
       const actions: string[] = [];
+      let deferredConfirm = false;
       if (ex.improvement?.status === "OPEN" && ex.improvement.responses[party] === null) {
         actions.push("respond_improvement");
       }
-      if (ex.obligors.includes(party) && !ex.confirmed[party] && (!ex.proofs[party] || Boolean(ex.contested?.[party]))) {
+      if (
+        ex.obligors.includes(party) &&
+        !ex.confirmed[party] &&
+        (!ex.proofs[party] || Boolean(ex.contested?.[party] && !ex.contested[party]!.proofReplaced))
+      ) {
         actions.push("submit_execution_proof");
       }
       if (ex.obligors.includes(cp) && !ex.confirmed[cp]) {
-        actions.push("confirm_execution");
-        if (ex.proofs[cp] && !ex.contested?.[cp]) actions.push("contest_execution");
+        const cpContested = ex.contested?.[cp] ?? null;
+        const cpProofReady = ex.proofs[cp] !== null && (!cpContested || Boolean(cpContested.proofReplaced));
+        if (cpProofReady) {
+          actions.push("confirm_execution");
+          actions.push("contest_execution");
+        } else {
+          deferredConfirm = true;
+        }
       }
       if (actions.length === 0) actions.push("wait_for_change");
+      if (deferredConfirm) actions.push("confirm_execution");
       actions.push("get_outcome");
       return actions;
     }
@@ -491,6 +524,7 @@ export function compactViewFor(state: DisputeState, party: Party, opts?: ViewOpt
   const showEvidence = state.status === "EVIDENCE";
   const showIssueNeg = state.status === "EVIDENCE" || state.status === "ISSUE_CONFIRMATION";
   const showIssues = state.issues !== null;
+  const showBargaining = state.status === "BARGAINING" || state.status === "DETERMINATION";
   const showNotice = state.status === "AWAITING_RESPONDENT" || (state.status === "UNRESOLVED" && state.parties.respondent === null);
 
   const fields = rawUntrusted.filter(
@@ -520,7 +554,7 @@ export function compactViewFor(state: DisputeState, party: Party, opts?: ViewOpt
     ...(showEvidence ? { evidence: full.evidence } : {}),
     ...(showIssueNeg ? { issueNegotiation: full.issueNegotiation } : {}),
     ...(showIssues ? { issues: full.issues } : {}),
-    ...(full.bargaining
+    ...(showBargaining && full.bargaining
       ? {
           bargaining: {
             round: full.bargaining.round,
@@ -554,13 +588,32 @@ export function compactViewFor(state: DisputeState, party: Party, opts?: ViewOpt
  * the low-entropy bounds can't be recovered by brute force, yet the platform can later prove which
  * mandate applied.
  */
-function documentParties(state: DisputeState) {
-  const party = (p: Party) => {
-    const ps = state.parties[p];
-    if (!ps) return null;
-    return { agentId: ps.id, principalId: ps.mandate.principalId, mandateCommitment: sha256Hex(`${state.audit.salt}:mandate:${canonicalJson(ps.mandate)}`) };
+function partyCommitment(state: DisputeState, ps: NonNullable<DisputeState["parties"]["respondent"]>) {
+  return {
+    agentId: ps.id,
+    principalId: ps.mandate.principalId,
+    mandateCommitment: sha256Hex(`${state.audit.salt}:mandate:${canonicalJson(ps.mandate)}`),
   };
-  return { contractHash: state.contractHash, claimant: party("claimant"), respondent: party("respondent") ?? { agentId: state.respondentId, principalId: null, mandateCommitment: null } };
+}
+
+function documentParties(state: DisputeState) {
+  const respondent = state.parties.respondent
+    ? partyCommitment(state, state.parties.respondent)
+    : { agentId: state.respondentId, principalId: null, mandateCommitment: null };
+  return {
+    contractHash: state.contractHash,
+    claimant: partyCommitment(state, state.parties.claimant),
+    respondent,
+  };
+}
+
+function settledDocumentParties(state: DisputeState) {
+  if (!state.parties.respondent) throw new Error("settled dispute is missing respondent");
+  return {
+    contractHash: state.contractHash,
+    claimant: partyCommitment(state, state.parties.claimant),
+    respondent: partyCommitment(state, state.parties.respondent),
+  };
 }
 
 export const NO_SHOW_NOTICE =
@@ -621,14 +674,18 @@ export function buildUnresolvedCertificate(state: DisputeState) {
 export function buildSettlementInstruction(state: DisputeState) {
   const o = state.outcome;
   if (o?.kind !== "SETTLED") throw new Error("dispute is not SETTLED");
+  const executionStatus =
+    state.status === "HONORED" || state.status === "BREACH_REPORTED" || state.status === "EXECUTION_PENDING"
+      ? state.status
+      : "EXECUTION_PENDING";
   return {
     type: "agent-mediate/settlement-instruction/v1" as const,
     rulesVersion: RULES_VERSION,
     rulesHash: RULES_HASH,
     disputeId: state.id,
-    parties: documentParties(state),
+    parties: settledDocumentParties(state),
     status: "SETTLED" as const,
-    executionStatus: state.status,
+    executionStatus,
     method: o.method,
     terms: o.terms,
     termsHash: computeTermsHash(o.terms),
@@ -661,7 +718,7 @@ export function findLeaks(text: string, state: DisputeState, recipient: Party): 
   const secrets = counterpartySecrets(state, recipient);
   if (secrets.length === 0) return [];
   const view = buildPartyView(state, recipient);
-  const visible = visibleDomainNumbers(view);
+  const visible = visibleDomainNumbers(view, state, recipient);
 
   const leaks: Leak[] = [];
   const seen = new Set<string>();
@@ -677,7 +734,7 @@ export function findLeaks(text: string, state: DisputeState, recipient: Party): 
   return leaks;
 }
 
-function visibleDomainNumbers(view: Omit<PartyView, "untrusted">): Set<number> {
+function visibleDomainNumbers(view: Omit<PartyView, "untrusted">, state?: DisputeState, recipient?: Party): Set<number> {
   const out = new Set<number>();
   const addPkg = (pkg: Package | null | undefined) => {
     if (!pkg) return;
@@ -685,6 +742,10 @@ function visibleDomainNumbers(view: Omit<PartyView, "untrusted">): Set<number> {
       if (typeof v === "number") out.add(v);
     }
   };
+  if (state?.bargaining && recipient) {
+    addPkg(partyProposal(state.bargaining.proposal, recipient)?.terms);
+    addPkg(state.bargaining.submissions[recipient]?.offer);
+  }
   const addIssues = (issues: Issue[] | null | undefined) => {
     if (!issues) return;
     for (const i of issues) {

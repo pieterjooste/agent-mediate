@@ -40,9 +40,9 @@ import {
   type DidWebService,
   type Mandate,
 } from "@agent-mediate/sdk";
-import { validateConfiguredMandates, validateMaxBoundsCeiling } from "./index.ts";
+import { MCP_VERSION, validateConfiguredMandates, validateMaxBoundsCeiling } from "./index.ts";
 
-export const MCP_CLI_VERSION = "0.2.5";
+export const MCP_CLI_VERSION = MCP_VERSION;
 export const CLI_SUBCOMMANDS: ReadonlySet<string> = new Set([
   "init",
   "sign-mandate",
@@ -506,15 +506,14 @@ async function runPracticeSmoke(opts: {
   }
 
   const outcome = await client.outcome(disputeId);
-  const doc = outcome.document as Record<string, unknown>;
+  const doc = outcome.document;
   const isSettled = doc.type === "agent-mediate/settlement-instruction/v1";
-  const rawMethod = isSettled ? doc.method : doc.reason;
   return {
     disputeId,
     status: view.status,
-    method: typeof rawMethod === "string" ? rawMethod : null,
-    terms: isSettled && doc.terms && typeof doc.terms === "object" ? (doc.terms as Record<string, number>) : null,
-    roundsCompleted: typeof doc.roundsCompleted === "number" ? doc.roundsCompleted : null,
+    method: isSettled ? doc.method : doc.reason,
+    terms: isSettled ? doc.terms : null,
+    roundsCompleted: doc.roundsCompleted,
     practiceBotDid: botDid,
     elapsedMs: Date.now() - started,
     verifyUrl: "https://ai-agents-mediation.com/verify",

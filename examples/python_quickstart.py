@@ -19,6 +19,7 @@ if str(REPO_PY_SRC) not in sys.path:
 
 from agent_mediate import (  # noqa: E402
     AgentMediateClient,
+    RULES_HASH,
     build_clause,
     contract_hash,
     generate_agent_key,
@@ -60,6 +61,7 @@ def main() -> None:
     check = verify_clause(
         clause,
         expected_platform_did=platform_did,
+        expected_rules_hash=RULES_HASH,
         expected_contract_hash=c_hash,
         claimant_id=claimant_key.did,
         respondent_id=respondent_key.did,

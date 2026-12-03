@@ -287,7 +287,15 @@ export function verifyProposalOpening(opening: ProposalAuditOpening): VerifiedPr
       return { ok: false, reason: "observedProposals must be an array" };
     }
     for (const obs of opening.observedProposals ?? []) {
-      if (!obs || typeof obs !== "object" || !obs.views || typeof obs.views !== "object" || Array.isArray(obs.views)) {
+      if (
+        !obs ||
+        typeof obs !== "object" ||
+        !Number.isSafeInteger(obs.round) ||
+        obs.round < 2 ||
+        !obs.views ||
+        typeof obs.views !== "object" ||
+        Array.isArray(obs.views)
+      ) {
         return { ok: false, reason: "malformed observedProposals entry" };
       }
       let checked = 0;
@@ -327,7 +335,7 @@ export const EMPTY_MERKLE_ROOT: string = sha256Hex("agent-mediate/checkpoint-emp
 export const BASE_ANCHOR_MAGIC = "414d4350";
 
 /** Deterministic chain hash for a signed transparency checkpoint document (`signedCheckpoint.document`). */
-export function computeCheckpointHash(checkpointDocument: Record<string, unknown>): string {
+export function computeCheckpointHash(checkpointDocument: object): string {
   return sha256Hex(CHECKPOINT_CHAIN_DOMAIN + canonicalJson(checkpointDocument));
 }
 

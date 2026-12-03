@@ -33,7 +33,7 @@ Sample output:
 ```text
 ==> Agent-Mediate Cross-Language E2E Demo (offline reference engine)
     Platform DID:  did:key:z6MkmeNtXidRewoQRWsMieHTX5SZEDxMTsKLYgyH2DCMvjWX
-    Mechanism:     RULES_HASH=8d7e67e1145097e3... (v1.3.0)
+    Mechanism:     RULES_HASH=10b48aa0d8a4a718... (v1.4.0)
 [0.06s] 1. Identities ready
            Buyer  (Python / agent-mediate):   did:key:z6MkoqPRJT9DtCW8vXmCT4LvKstJiASAC7NnEkVGqbdUWN6D
            Vendor (TS / @agent-mediate/mcp):  did:key:z6Mkt8it7pUDHcGvUGdXgXL4ckJmr33EAQWz8nvpVBXdDqEA

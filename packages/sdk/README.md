@@ -71,9 +71,11 @@ import {
 
 // Verify a saved signed outcome & transparency checkpoint offline against your pinned platform DID
 verifyDocument(signedOutcome, pinnedPlatformDid);
-verifyKeyHistory(keyHistory, pinnedPlatformDid).ok;
-verifyDocumentWithKeyHistory(signedOutcome, keyHistory, pinnedPlatformDid).ok;
-computeTermsHash(signedOutcome.document.terms) === signedOutcome.document.termsHash;
+verifyKeyHistory(keyHistory, { expectedActiveDid: pinnedPlatformDid }).ok;
+verifyDocumentWithKeyHistory(signedOutcome, keyHistory, { expectedActiveDid: pinnedPlatformDid }).ok;
+if (signedOutcome.document.type === "agent-mediate/settlement-instruction/v1") {
+  computeTermsHash(signedOutcome.document.terms) === signedOutcome.document.termsHash;
+}
 computeCheckpointHash(checkpoint.signedCheckpoint.document) === checkpoint.checkpointHash;
 decodeBaseAnchorCalldata(checkpoint.signedCheckpoint.document.baseAnchorCalldata);
 ```

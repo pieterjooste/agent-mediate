@@ -24,7 +24,8 @@ export const MAX_CLOCK_SKEW_SECONDS = 300;
 export const WEBHOOK_SIGNATURE_TAG = "agent-mediate-webhook-v1";
 const TAG = /^[A-Za-z0-9_.:-]{1,64}$/;
 const LABEL = "sig1";
-const DERIVED = new Set(["@method", "@target-uri"]);
+const MAX_SIGNATURE_INPUT_LEN = 2048;
+const MAX_SIGNATURE_HEADER_LEN = 512;
 const ALLOWED_COMPONENTS = new Set(["@method", "@target-uri", "content-digest", "idempotency-key"]);
 const NONCE = /^[A-Za-z0-9_\-.:]{16,128}$/;
 const SIGNATURE_INPUT = /^sig1=\(((?:"[^"\s]+"(?: "[^"\s]+")*)?)\)((?:;[a-z]+=(?:"[^"\\]*"|\d+))*)$/;
@@ -156,6 +157,9 @@ export function verifyRequest(input: VerifyRequestInput): VerifyResult {
   const sigInput = input.header("signature-input");
   const sigHeader = input.header("signature");
   if (!sigInput || !sigHeader) return { ok: false, reason: "missing Signature-Input or Signature header" };
+  if (sigInput.length > MAX_SIGNATURE_INPUT_LEN || sigHeader.length > MAX_SIGNATURE_HEADER_LEN) {
+    return { ok: false, reason: "Signature-Input or Signature header exceeds maximum length" };
+  }
   if (HAS_CTL.test(sigInput) || HAS_CTL.test(sigHeader)) {
     return { ok: false, reason: "Signature-Input or Signature contains control characters" };
   }
@@ -281,8 +285,8 @@ export function verifyDisputeActionTarget(
   if (!proof || typeof proof.method !== "string" || typeof proof.targetUri !== "string") {
     return { ok: false, reason: "invalid proof method or targetUri" };
   }
-  if (/[\s\x00-\x1f\x7f]/.test(proof.method) || /[\s\x00-\x1f\x7f]/.test(proof.targetUri)) {
-    return { ok: false, reason: "proof method or targetUri contains whitespace or control characters" };
+  if (/[\s\x00-\x1f\x7f\\]/.test(proof.method) || /[\s\x00-\x1f\x7f\\]/.test(proof.targetUri)) {
+    return { ok: false, reason: "proof method or targetUri contains whitespace, backslash, or control characters" };
   }
   if (!opts || typeof opts.expectedDisputeId !== "string" || opts.expectedDisputeId.length === 0) {
     return { ok: false, reason: "expectedDisputeId must be a non-empty string" };
@@ -313,6 +317,12 @@ export function verifyDisputeActionTarget(
       const parsed = new URL(proof.targetUri);
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
         return { ok: false, reason: "proof targetUri must use http or https" };
+      }
+      if (parsed.username !== "" || parsed.password !== "") {
+        return { ok: false, reason: "proof targetUri must not contain userinfo" };
+      }
+      if (parsed.pathname !== rawPath) {
+        return { ok: false, reason: "proof targetUri path is non-canonical" };
       }
       rest = `${rawPath}${rawMatch[2] ?? ""}${rawMatch[3] ?? ""}`;
     } catch {
@@ -434,12 +444,15 @@ export function verifyRequestProof(
   if (typeof proof.method !== "string" || typeof proof.targetUri !== "string") {
     return { ok: false, reason: "invalid method or targetUri" };
   }
-  if (/[\s\x00-\x1f\x7f]/.test(proof.method) || /[\s\x00-\x1f\x7f]/.test(proof.targetUri)) {
-    return { ok: false, reason: "proof method or targetUri contains whitespace or control characters" };
+  if (/[\s\x00-\x1f\x7f\\]/.test(proof.method) || /[\s\x00-\x1f\x7f\\]/.test(proof.targetUri)) {
+    return { ok: false, reason: "proof method or targetUri contains whitespace, backslash, or control characters" };
   }
   // CR-CORE-L2: a verifier must answer {ok:false}, never throw, on malformed stored proofs.
   if (typeof proof.signatureInput !== "string" || typeof proof.signature !== "string" || typeof proof.keyid !== "string") {
     return { ok: false, reason: "invalid signatureInput, signature or keyid" };
+  }
+  if (proof.signatureInput.length > MAX_SIGNATURE_INPUT_LEN || proof.signature.length > MAX_SIGNATURE_HEADER_LEN) {
+    return { ok: false, reason: "signatureInput or signature exceeds maximum length" };
   }
   if (HAS_CTL.test(proof.signatureInput) || HAS_CTL.test(proof.signature)) {
     return { ok: false, reason: "signatureInput or signature contains control characters" };
@@ -496,9 +509,8 @@ export function verifyRequestProof(
     };
   }
   if (new Set(components).size !== components.length) return { ok: false, reason: "duplicate covered component" };
-  const allowedComponents = new Set(["@method", "@target-uri", "content-digest", "idempotency-key"]);
   for (const c of components) {
-    if (!allowedComponents.has(c)) return { ok: false, reason: `unsupported component ${c}` };
+    if (!ALLOWED_COMPONENTS.has(c)) return { ok: false, reason: `unsupported component ${c}` };
   }
   for (const required of ["@method", "@target-uri"]) {
     if (!components.includes(required)) return { ok: false, reason: `${required} must be covered` };

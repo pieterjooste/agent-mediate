@@ -3,12 +3,18 @@ import { createHash } from "node:crypto";
 /** Published deterministic mechanism rules version embedded in outcomes and pre-dispute clauses. */
 export const RULES_VERSION = "1.4.0";
 
+/** Maximum nesting depth accepted by `canonicalJson` (deterministic cross-language DoS bound). */
+export const MAX_CANONICAL_JSON_DEPTH = 64;
+
 /**
  * RFC 8785 (JCS) deterministic JSON: object keys sorted recursively by UTF-16 code units,
  * `-0` normalized to `0`, non-finite numbers rejected, `undefined` object fields omitted.
  * Used for every hash and signature so the same logical JSON value canonicalizes identically across languages.
  */
-export function canonicalJson(value: unknown): string {
+export function canonicalJson(value: unknown, depth = 0): string {
+  if (depth > MAX_CANONICAL_JSON_DEPTH) {
+    throw new RangeError(`canonicalJson maximum nesting depth (${MAX_CANONICAL_JSON_DEPTH}) exceeded`);
+  }
   if (value === null) return "null";
   if (typeof value === "boolean") return value ? "true" : "false";
   if (typeof value === "number") {
@@ -24,7 +30,7 @@ export function canonicalJson(value: unknown): string {
     const parts: string[] = [];
     for (let i = 0; i < value.length; i++) {
       const item = value[i];
-      parts.push(item === undefined ? "null" : canonicalJson(item));
+      parts.push(item === undefined ? "null" : canonicalJson(item, depth + 1));
     }
     return `[${parts.join(",")}]`;
   }
@@ -40,7 +46,7 @@ export function canonicalJson(value: unknown): string {
     const parts: string[] = [];
     for (const key of Object.keys(rec).sort()) {
       const v = rec[key];
-      if (v !== undefined) parts.push(`${JSON.stringify(key)}:${canonicalJson(v)}`);
+      if (v !== undefined) parts.push(`${JSON.stringify(key)}:${canonicalJson(v, depth + 1)}`);
     }
     return `{${parts.join(",")}}`;
   }

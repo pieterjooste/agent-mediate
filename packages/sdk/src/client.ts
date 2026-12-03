@@ -40,8 +40,10 @@ import {
   HONOURS_ATTESTATION_TYPE,
   isDidKey,
   parseHonoursSubject,
+  SETTLEMENT_INSTRUCTION_TYPE,
   signMandate,
   signRequest,
+  UNRESOLVED_CERTIFICATE_TYPE,
   verifyAgentCardSignature,
   verifyDocument,
   verifyDocumentWithKeyHistory,
@@ -55,9 +57,11 @@ import {
   type DisputeNoticeDocument,
   type HonoursAttestationDocument,
   type KeyHistoryDocument,
+  type OutcomeDocument,
   type PartyContact,
   type RequestSignatureProof,
   type SignedDocument,
+  type TransparencyCheckpointDocument,
 } from "@agent-mediate/protocol";
 import { AgentMediateError } from "./errors.ts";
 import { discoverRespondent, type DiscoveredRespondent, type DiscoverRespondentOptions } from "./discover.ts";
@@ -129,19 +133,6 @@ export interface CheckpointAnchorInfo {
   anchoredAt: number;
 }
 
-export interface TransparencyCheckpointDocument {
-  type: "agent-mediate/transparency-checkpoint/v1";
-  rulesVersion: string;
-  rulesHash: string;
-  environment: string;
-  checkpointSeq: number;
-  merkleRoot: string;
-  disputeCount: number;
-  prevCheckpointHash: string;
-  baseAnchorCalldata: string;
-  issuedAt: number;
-}
-
 export interface TransparencyCheckpointInfo {
   signedCheckpoint: SignedDocument<TransparencyCheckpointDocument>;
   checkpointHash: string;
@@ -194,7 +185,7 @@ export interface AuditOptions {
   /** Reject when the audit response carries no Base L2 anchor (`M5`). */
   requireAnchor?: boolean;
   /** Cross-check the verified audit chain and checkpoint leaf against a signed outcome (`M5`). */
-  expectedOutcome?: SignedDocument<Record<string, unknown>>;
+  expectedOutcome?: SignedDocument<OutcomeDocument> | SignedDocument<Record<string, unknown>>;
 }
 
 export interface SignaturesOptions {
@@ -433,7 +424,7 @@ export interface FileDisputeInput extends MandateInput {
   webhookUrl?: string;
   respondentContact?: PartyContact;
   clause?: DisputeClause;
-  /** Verify outbound respondent delivery before settling the $2.00 x402 fee; aborts with 422 RESPONDENT_UNREACHABLE ($0.00 charged) if unreachable. */
+  /** Verify outbound respondent delivery before settling any active x402 filing fee ($0.00 while waived); aborts with 422 RESPONDENT_UNREACHABLE ($0.00 charged) if unreachable. */
   requireDelivery?: boolean;
   /** Accepted $0.00 pre-filing handshake invite ID from POST /v1/invites. */
   inviteId?: string;
@@ -546,6 +537,37 @@ export interface PublicInviteView {
   securityNote?: string;
 }
 
+export interface GetPublicNoticeOptions extends VerifyNoticeOptions {
+  /** Verify `signedNotice` signature & envelope bindings against the pinned/verified platform DID (default: `true`). */
+  verify?: boolean;
+}
+
+export interface PublicNoticeView {
+  disputeId: string;
+  status: string;
+  environment: string;
+  platformDid: string;
+  claimantId: string;
+  respondentId: string;
+  contractHash: string;
+  feeMode: "FILER_PAYS";
+  respondentFeeDue: boolean;
+  joinDeadline: number | null;
+  noticeUrl: string;
+  signedNotice: SignedDocument<DisputeNoticeDocument>;
+  delivery?: NoticeDelivery;
+  onboarding?: {
+    aiAssistantPrompt: string;
+    mcpCommand: string;
+    typescriptSdk: string;
+    pythonSdk: string;
+    joinEndpoint: string;
+    disputeEndpoint: string;
+    llmsTxtUrl: string;
+  };
+  securityNote?: string;
+}
+
 export interface JoinInput extends MandateInput {
   discloseGapOnFailure?: boolean;
   webhookUrl?: string;
@@ -553,6 +575,11 @@ export interface JoinInput extends MandateInput {
 }
 
 export interface OfferInput {
+  /**
+   * Required on every round — including Round 2+ when `proposalResponse: "accept"` is set — because rounds are
+   * simultaneous and blind: if the counterparty rejects `openProposal` (or if it is a non-settling stand-in),
+   * your fallback `offer` (subject to non-retraction) resolves crossing/midpoint (`SDK-3`).
+   */
   offer: Package;
   /** Required with your first offer. Never disclosed. */
   private?: { weights: Record<string, number>; walkaway: Package; limits?: IssueLimits };
@@ -1163,6 +1190,8 @@ export class AgentMediateClient<DefaultView extends ViewOption = "full"> {
       doc.curedLateCount !== entry.curedLateCount ||
       doc.fulfilmentRate !== 1 ||
       entry.fulfilmentRate !== 1 ||
+      doc.standingStrength !== entry.standingStrength ||
+      (doc.standingStrength !== undefined && doc.standingStrength !== "basic" && doc.standingStrength !== "domain-corroborated") ||
       doc.lastHonoredAt !== entry.lastHonoredAt
     ) {
       throw new AgentMediateError(0, "HONOURS_MISMATCH", "Honours Roll entry disagrees with signedAttestation");
@@ -1201,7 +1230,7 @@ export class AgentMediateClient<DefaultView extends ViewOption = "full"> {
 
   /**
    * Send a `$0.00` pre-filing mediation invite (`POST /v1/invites`) to verify respondent reachability and bind
-   * a cold respondent's `did:key` before paying the `$2.00` filing fee. Verifies `signedInvite` against the platform DID.
+   * a cold respondent's `did:key` before paying any active x402 filing fee (`$0.00` while waived). Verifies `signedInvite` against the platform DID.
    */
   async createInvite(input: CreateInviteInput, idempotencyKey?: string): Promise<InviteCreated> {
     const res = await this.post<InviteCreated>("/v1/invites", input, idempotencyKey);
@@ -1222,6 +1251,9 @@ export class AgentMediateClient<DefaultView extends ViewOption = "full"> {
    * Fetch public invite metadata (`GET /i/:token?format=json`) from either a bare invite token or a same-origin
    * `/i/<token>` capability URL (normalising the apex `https://ai-agents-mediation.com` origin to the API origin),
    * verifying `signedInvite` and envelope field bindings by default.
+   *
+   * Automatically permits either party to the invite (`doc.claimantId === this.did` or `effectiveRespondentId === this.did`)
+   * when `opts.respondentId` is omitted; third-party callers fail closed unless `{ allowThirdParty: true }` or `{ respondentId }` is passed (`SDK-2`).
    */
   async getPublicInvite(inviteUrlOrToken: string, opts: GetPublicInviteOptions = {}): Promise<PublicInviteView> {
     const token = extractInviteToken(inviteUrlOrToken, this.baseUrl);
@@ -1234,7 +1266,8 @@ export class AgentMediateClient<DefaultView extends ViewOption = "full"> {
       if (!res?.signedInvite || typeof res.signedInvite !== "object") {
         throw new AgentMediateError(0, "INVITE_MISMATCH", "public invite response is missing signedInvite");
       }
-      const doc = await this.verifyInvite(res.signedInvite, opts);
+      const { respondentId: expectedRespondent, allowThirdParty, ...restOpts } = opts;
+      const doc = await this.verifyInvite(res.signedInvite, { ...restOpts, allowThirdParty: true });
       if (
         res.inviteId !== doc.inviteId ||
         res.claimantId !== doc.claimantId ||
@@ -1247,6 +1280,76 @@ export class AgentMediateClient<DefaultView extends ViewOption = "full"> {
       }
       if (doc.respondentId === null && res.respondentId !== null && !isDidKey(res.respondentId)) {
         throw new AgentMediateError(0, "INVITE_MISMATCH", "public invite respondentId is malformed");
+      }
+      const effectiveRespondentId = doc.respondentId ?? res.respondentId;
+      if (expectedRespondent !== undefined) {
+        if (effectiveRespondentId !== expectedRespondent) {
+          throw new AgentMediateError(
+            0,
+            "INVITE_MISMATCH",
+            `invite respondentId ${String(effectiveRespondentId)} does not match expected ${expectedRespondent}`,
+            { hint: "Pass { allowThirdParty: true } to inspect an invite addressed to another party." },
+          );
+        }
+      } else if (!allowThirdParty && effectiveRespondentId !== null && effectiveRespondentId !== this.did && doc.claimantId !== this.did) {
+        throw new AgentMediateError(
+          0,
+          "INVITE_MISMATCH",
+          `invite respondentId ${effectiveRespondentId} does not match this agent (${this.did})`,
+          { hint: "Pass { allowThirdParty: true } to inspect an invite addressed to another party." },
+        );
+      }
+    }
+    return res;
+  }
+
+  /**
+   * Fetch public Notice of Dispute metadata (`GET /n/:token?format=json`) from either a bare notice token or a same-origin
+   * `/n/<token>` capability URL (normalising the apex `https://ai-agents-mediation.com` origin to the API origin),
+   * verifying `signedNotice` and envelope field bindings by default (`CR4-21`).
+   *
+   * Automatically permits either party (`doc.claimantId === this.did` or `doc.respondentId === this.did`) when
+   * `opts.respondentId` is omitted; third parties fail closed unless `{ allowThirdParty: true }` or `{ respondentId }` is passed.
+   */
+  async getPublicNotice(noticeUrlOrToken: string, opts: GetPublicNoticeOptions = {}): Promise<PublicNoticeView> {
+    const token = extractNoticeToken(noticeUrlOrToken, this.baseUrl);
+    const res = await this.getPublic<PublicNoticeView>(
+      `/n/${encodeURIComponent(token)}?format=json`,
+      "HTTP_ERROR",
+      `could not read /n/${token}`,
+    );
+    if (opts.verify !== false) {
+      if (!res?.signedNotice || typeof res.signedNotice !== "object") {
+        throw new AgentMediateError(0, "NOTICE_MISMATCH", "public notice response is missing signedNotice");
+      }
+      const { respondentId: expectedRespondent, allowThirdParty, ...restOpts } = opts;
+      const doc = await this.verifyNotice(res.signedNotice, { ...restOpts, allowThirdParty: true });
+      if (
+        res.disputeId !== doc.disputeId ||
+        res.claimantId !== doc.claimantId ||
+        res.respondentId !== doc.respondentId ||
+        res.contractHash !== doc.contractHash ||
+        res.environment !== doc.environment ||
+        (doc.noticeUrl !== undefined && res.noticeUrl !== doc.noticeUrl)
+      ) {
+        throw new AgentMediateError(0, "NOTICE_MISMATCH", "public notice metadata disagrees with signedNotice.document");
+      }
+      if (expectedRespondent !== undefined) {
+        if (doc.respondentId !== expectedRespondent) {
+          throw new AgentMediateError(
+            0,
+            "NOTICE_MISMATCH",
+            `notice respondentId ${doc.respondentId} does not match expected ${expectedRespondent}`,
+            { hint: "Pass { allowThirdParty: true } to inspect a notice addressed to another party." },
+          );
+        }
+      } else if (!allowThirdParty && doc.respondentId !== this.did && doc.claimantId !== this.did) {
+        throw new AgentMediateError(
+          0,
+          "NOTICE_MISMATCH",
+          `notice respondentId ${doc.respondentId} does not match this agent (${this.did})`,
+          { hint: "Pass { allowThirdParty: true } to inspect a notice addressed to another party." },
+        );
       }
     }
     return res;
@@ -1679,6 +1782,11 @@ export class AgentMediateClient<DefaultView extends ViewOption = "full"> {
     return this.post(this.viewPath(`/v1/disputes/${encodeURIComponent(id)}/execution/proof`), { reference }, idempotencyKey);
   }
 
+  /**
+   * Confirm that the counterparty obligor has performed their settlement obligation (`POST /v1/disputes/{id}/execution/confirm`).
+   * Note: `view.execution.confirmed` is `Record<Party, boolean>` (`true`/`false`, never `null`) keyed by the **obligor**
+   * party whose obligation was confirmed (e.g., when claimant confirms respondent's refund, `execution.confirmed.respondent` becomes `true`).
+   */
   confirmExecution(id: string, idempotencyKey?: string): Promise<DisputeResponse<DefaultViewOf<DefaultView>>> {
     return this.post(this.viewPath(`/v1/disputes/${encodeURIComponent(id)}/execution/confirm`), {}, idempotencyKey);
   }
@@ -1783,7 +1891,12 @@ export class AgentMediateClient<DefaultView extends ViewOption = "full"> {
     }
     const expectedRespondent = opts.respondentId ?? (opts.allowThirdParty ? undefined : this.did);
     if (expectedRespondent !== undefined && doc.respondentId !== expectedRespondent) {
-      throw new AgentMediateError(0, "NOTICE_MISMATCH", `notice respondentId ${doc.respondentId} does not match expected ${expectedRespondent}`);
+      throw new AgentMediateError(
+        0,
+        "NOTICE_MISMATCH",
+        `notice respondentId ${doc.respondentId} does not match expected ${expectedRespondent}`,
+        { hint: "Pass { allowThirdParty: true } to verify a notice addressed to another party." },
+      );
     }
     if (opts.contractHash !== undefined && doc.contractHash !== opts.contractHash) {
       throw new AgentMediateError(0, "NOTICE_MISMATCH", `notice contractHash ${doc.contractHash} does not match expected ${opts.contractHash}`);
@@ -1842,9 +1955,19 @@ export class AgentMediateClient<DefaultView extends ViewOption = "full"> {
       throw new AgentMediateError(0, "INVITE_MISMATCH", `invite claimantId ${doc.claimantId} does not match expected ${opts.claimantId}`);
     }
     if (opts.respondentId !== undefined && doc.respondentId !== opts.respondentId) {
-      throw new AgentMediateError(0, "INVITE_MISMATCH", `invite respondentId ${String(doc.respondentId)} does not match expected ${opts.respondentId}`);
+      throw new AgentMediateError(
+        0,
+        "INVITE_MISMATCH",
+        `invite respondentId ${String(doc.respondentId)} does not match expected ${opts.respondentId}`,
+        { hint: "Pass { allowThirdParty: true } to verify an invite addressed to another party." },
+      );
     } else if (opts.respondentId === undefined && !opts.allowThirdParty && doc.respondentId !== null && doc.respondentId !== this.did) {
-      throw new AgentMediateError(0, "INVITE_MISMATCH", `invite respondentId ${doc.respondentId} does not match this agent (${this.did})`);
+      throw new AgentMediateError(
+        0,
+        "INVITE_MISMATCH",
+        `invite respondentId ${doc.respondentId} does not match this agent (${this.did})`,
+        { hint: "Pass { allowThirdParty: true } (or use getPublicInvite() as claimant) to inspect an invite addressed to another party." },
+      );
     }
     if (opts.contractHash !== undefined && doc.contractHash !== opts.contractHash) {
       throw new AgentMediateError(0, "INVITE_MISMATCH", `invite contractHash ${doc.contractHash} does not match expected ${opts.contractHash}`);
@@ -1893,24 +2016,33 @@ export class AgentMediateClient<DefaultView extends ViewOption = "full"> {
   }
 
   /**
-   * The platform-signed outcome (DISC-4, SEC3-8, SEC3-4, KEY-1). Verifies the signature against `platformDid`
+   * The platform-signed outcome (DISC-4, SEC3-8, SEC3-4, KEY-1, SDK-1). Verifies the signature against `platformDid`
    * (or a retired key signed into `/.well-known/key-history.json` by `platformDid`), and checks `disputeId`,
-   * party membership, `expectedEnvironment`, and `expectedRulesHash` when configured.
+   * party membership, `expectedEnvironment`, `expectedRulesHash`, `termsHash`, and `outcomeHash`.
+   *
+   * Narrow on `res.document.type === SETTLEMENT_INSTRUCTION_TYPE` (settled; `res.document.method`, `res.document.terms`)
+   * vs `UNRESOLVED_CERTIFICATE_TYPE` (unresolved; `res.document.reason`, `res.document.issuedAt`).
    */
-  async outcome(id: string): Promise<SignedDocument<Record<string, unknown>>> {
+  async outcome(id: string): Promise<SignedDocument<OutcomeDocument>> {
     const doc = await this.get<SignedDocument<Record<string, unknown>>>(`/v1/disputes/${encodeURIComponent(id)}/outcome`);
     if (!(await this.verifyPlatformDocument(doc))) {
       throw new AgentMediateError(0, "INVALID_PLATFORM_SIGNATURE", "outcome signature does not verify against the platform did");
     }
     const payload = doc.document;
-    if (
-      payload.type !== "agent-mediate/settlement-instruction/v1" &&
-      payload.type !== "agent-mediate/unresolved-certificate/v1"
-    ) {
+    if (payload.type !== SETTLEMENT_INSTRUCTION_TYPE && payload.type !== UNRESOLVED_CERTIFICATE_TYPE) {
       throw new AgentMediateError(0, "OUTCOME_MISMATCH", `unexpected outcome document.type ${String(payload.type)}`);
     }
     if (payload.disputeId !== id) {
       throw new AgentMediateError(0, "OUTCOME_MISMATCH", `outcome disputeId ${String(payload.disputeId)} does not match requested ${id}`);
+    }
+    if (typeof payload.rulesVersion !== "string" || payload.rulesVersion.length === 0) {
+      throw new AgentMediateError(0, "OUTCOME_MISMATCH", "outcome document is missing rulesVersion");
+    }
+    if (typeof payload.rulesHash !== "string" || !/^[a-f0-9]{64}$/.test(payload.rulesHash)) {
+      throw new AgentMediateError(0, "OUTCOME_MISMATCH", "outcome document is missing a valid 64-hex rulesHash");
+    }
+    if (typeof payload.environment !== "string" || payload.environment.length === 0) {
+      throw new AgentMediateError(0, "OUTCOME_MISMATCH", "outcome document is missing environment");
     }
     if (this.expectedEnvironment !== undefined && payload.environment !== this.expectedEnvironment) {
       throw new AgentMediateError(0, "OUTCOME_MISMATCH", `outcome environment ${String(payload.environment)} does not match expected ${this.expectedEnvironment}`);
@@ -1918,8 +2050,16 @@ export class AgentMediateClient<DefaultView extends ViewOption = "full"> {
     if (this.expectedRulesHash !== undefined && payload.rulesHash !== this.expectedRulesHash) {
       throw new AgentMediateError(0, "OUTCOME_MISMATCH", `outcome rulesHash ${String(payload.rulesHash)} does not match expected ${this.expectedRulesHash}`);
     }
-    const parties = payload.parties as { claimant?: { agentId?: string } | null; respondent?: { agentId?: string } | null } | undefined;
-    if (parties?.claimant?.agentId !== this.did && parties?.respondent?.agentId !== this.did) {
+    const parties = payload.parties as
+      | { contractHash?: unknown; claimant?: { agentId?: string } | null; respondent?: { agentId?: string } | null }
+      | undefined;
+    if (
+      !parties ||
+      typeof parties !== "object" ||
+      typeof parties.contractHash !== "string" ||
+      !/^[a-f0-9]{64}$/.test(parties.contractHash) ||
+      (parties.claimant?.agentId !== this.did && parties.respondent?.agentId !== this.did)
+    ) {
       throw new AgentMediateError(0, "OUTCOME_MISMATCH", `outcome for ${id} does not name this agent (${this.did}) as a party`);
     }
     if (typeof payload.outcomeHash !== "string" || !/^[a-f0-9]{64}$/.test(payload.outcomeHash)) {
@@ -1928,7 +2068,7 @@ export class AgentMediateClient<DefaultView extends ViewOption = "full"> {
     if (typeof payload.auditRoot !== "string" || !/^[a-f0-9]{64}$/.test(payload.auditRoot)) {
       throw new AgentMediateError(0, "OUTCOME_MISMATCH", "outcome document is missing a valid 64-hex auditRoot");
     }
-    if (payload.type === "agent-mediate/settlement-instruction/v1") {
+    if (payload.type === SETTLEMENT_INSTRUCTION_TYPE) {
       if (
         payload.status !== "SETTLED" ||
         (payload.executionStatus !== "EXECUTION_PENDING" &&
@@ -1939,6 +2079,9 @@ export class AgentMediateClient<DefaultView extends ViewOption = "full"> {
         !Number.isSafeInteger(payload.settledAt) ||
         !Number.isSafeInteger(payload.roundsCompleted) ||
         (payload.roundsCompleted as number) < 0 ||
+        !Array.isArray(payload.issues) ||
+        !Array.isArray(payload.obligors) ||
+        !Number.isSafeInteger(payload.executionDeadline) ||
         !payload.terms ||
         typeof payload.terms !== "object" ||
         Array.isArray(payload.terms) ||
@@ -1957,11 +2100,16 @@ export class AgentMediateClient<DefaultView extends ViewOption = "full"> {
         throw new AgentMediateError(0, "OUTCOME_MISMATCH", "settlement instruction outcomeHash, termsHash, or status is inconsistent");
       }
     } else {
+      const participation = payload.participation as { claimant?: unknown; respondent?: unknown } | undefined;
       if (
         payload.status !== "UNRESOLVED" ||
         typeof payload.reason !== "string" ||
         !Number.isSafeInteger(payload.issuedAt) ||
         !Number.isSafeInteger(payload.roundsCompleted) ||
+        !participation ||
+        typeof participation !== "object" ||
+        typeof participation.claimant !== "string" ||
+        typeof participation.respondent !== "string" ||
         computeOutcomeHash(
           {
             kind: "UNRESOLVED",
@@ -1975,7 +2123,7 @@ export class AgentMediateClient<DefaultView extends ViewOption = "full"> {
         throw new AgentMediateError(0, "OUTCOME_MISMATCH", "unresolved certificate outcomeHash or status is inconsistent");
       }
     }
-    return doc;
+    return doc as unknown as SignedDocument<OutcomeDocument>;
   }
 
   /** Poll until `predicate(view)` holds or the timeout passes. Returns the last response. */
@@ -2551,53 +2699,67 @@ export function createWebhookReplayGuard(opts: WebhookReplayGuardOptions = {}): 
   };
 }
 
-const INVITE_TOKEN_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const CAPABILITY_TOKEN_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
-function extractInviteToken(inviteUrlOrToken: string, baseUrl: string): string {
-  if (typeof inviteUrlOrToken !== "string" || !inviteUrlOrToken.trim()) {
-    throw new Error("inviteUrlOrToken must be a non-empty invite token or capability URL");
+function extractCapabilityToken(
+  urlOrToken: string,
+  baseUrl: string,
+  segment: "i" | "n",
+  errorCode: "INVITE_MISMATCH" | "NOTICE_MISMATCH",
+  label: string,
+): string {
+  if (typeof urlOrToken !== "string" || !urlOrToken.trim()) {
+    throw new Error(`${label}UrlOrToken must be a non-empty ${label} token or capability URL`);
   }
-  const raw = inviteUrlOrToken.trim();
+  const raw = urlOrToken.trim();
   if (/[\x00-\x20\x7f\\]/.test(raw)) {
-    throw new Error("inviteUrlOrToken contains invalid characters");
+    throw new Error(`${label}UrlOrToken contains invalid characters`);
   }
   if (raw.includes("://")) {
     let parsed: URL;
     try {
       parsed = new URL(raw);
     } catch {
-      throw new Error(`invalid invite URL: ${raw}`);
+      throw new Error(`invalid ${label} URL: ${raw}`);
     }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      throw new Error(`invite URL must use http:// or https://, got ${parsed.protocol}`);
+      throw new Error(`${label} URL must use http:// or https://, got ${parsed.protocol}`);
     }
     if (parsed.username !== "" || parsed.password !== "" || parsed.hash !== "") {
-      throw new Error("invite URL must not contain credentials or fragments");
+      throw new Error(`${label} URL must not contain credentials or fragments`);
     }
     const baseParsed = new URL(baseUrl);
     const originUrl = normalizeBaseUrl(parsed.origin);
     const baseOrigin = normalizeBaseUrl(baseParsed.origin);
     if (originUrl !== baseOrigin) {
-      throw new AgentMediateError(0, "INVITE_MISMATCH", `invite URL origin ${originUrl} does not match client baseUrl ${baseOrigin}`);
+      throw new AgentMediateError(0, errorCode, `${label} URL origin ${originUrl} does not match client baseUrl ${baseOrigin}`);
     }
     const basePath = baseParsed.pathname === "/" ? "" : baseParsed.pathname.replace(/\/+$/, "");
     let relPath = parsed.pathname;
     if (basePath) {
       if (!relPath.startsWith(`${basePath}/`)) {
-        throw new AgentMediateError(0, "INVITE_MISMATCH", `invite URL path ${parsed.pathname} does not match client baseUrl path ${basePath}`);
+        throw new AgentMediateError(0, errorCode, `${label} URL path ${parsed.pathname} does not match client baseUrl path ${basePath}`);
       }
       relPath = relPath.slice(basePath.length);
     }
-    const match = /^\/i\/([A-Za-z0-9_-]{1,128})$/.exec(relPath);
+    const match = new RegExp(`^/${segment}/([A-Za-z0-9_-]{1,128})$`).exec(relPath);
     if (!match) {
-      throw new Error(`invite URL path must match /i/<token>, got ${parsed.pathname}`);
+      throw new Error(`${label} URL path must match /${segment}/<token>, got ${parsed.pathname}`);
     }
     return match[1]!;
   }
-  if (!INVITE_TOKEN_RE.test(raw)) {
-    throw new Error("invalid invite token");
+  if (!CAPABILITY_TOKEN_RE.test(raw)) {
+    throw new Error(`invalid ${label} token`);
   }
   return raw;
+}
+
+function extractInviteToken(inviteUrlOrToken: string, baseUrl: string): string {
+  return extractCapabilityToken(inviteUrlOrToken, baseUrl, "i", "INVITE_MISMATCH", "invite");
+}
+
+function extractNoticeToken(noticeUrlOrToken: string, baseUrl: string): string {
+  return extractCapabilityToken(noticeUrlOrToken, baseUrl, "n", "NOTICE_MISMATCH", "notice");
 }
 
 /** sha256 hex of evidence content (the content itself is never uploaded). */

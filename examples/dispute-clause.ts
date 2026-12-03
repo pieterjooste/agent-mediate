@@ -16,6 +16,7 @@ import {
   buildClause,
   contractHash,
   generateAgentKey,
+  RULES_HASH,
   signClause,
   verifyClause,
 } from "@agent-mediate/sdk";
@@ -73,6 +74,7 @@ const coSignedClause = signClause(buyerSigned, sellerKey);
 // 3. Verify offline before persisting with the contract
 const verified = verifyClause(coSignedClause, {
   expectedPlatformDid: platformDid,
+  expectedRulesHash: RULES_HASH,
   expectedContractHash: hashA,
   claimantId: buyerKey.did,
   respondentId: sellerKey.did,

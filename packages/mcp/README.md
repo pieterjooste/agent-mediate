@@ -63,16 +63,18 @@ No counterparty required to test your integration end-to-end:
 
 | Variable | Required | Description |
 |---|---|---|
-| `AGENT_MEDIATE_URL` | Yes | Agent-Mediate API base URL (`https://api.ai-agents-mediation.com` for production) |
-| `AGENT_MEDIATE_AGENT_KEY_FILE` | Yes | Path to Ed25519 PKCS#8 PEM file (created with mode `0600` if missing) |
-| `AGENT_MEDIATE_PLATFORM_DID` | Production | Pinned platform `did:key` used to verify signed outcomes, invites, notices, and attestations (required in production and on `eip155:8453`) |
+| `AGENT_MEDIATE_URL` | Optional | Agent-Mediate API base URL (default: `https://api.ai-agents-mediation.com`) |
+| `AGENT_MEDIATE_AGENT_KEY_FILE` | Optional | Path to Ed25519 PKCS#8 PEM file (default: `~/.agent-mediate/agent-key.pem`, created with mode `0600` if missing; falls back to an ephemeral key if the default home directory is read-only) |
+| `AGENT_MEDIATE_PLATFORM_DID` | Production | Pinned platform `did:key` used to verify signed outcomes, invites, notices, and attestations (automatically pinned on `https://api.ai-agents-mediation.com`; required on custom production origins and on `eip155:8453`) |
 | `AGENT_MEDIATE_EXPECTED_ENV` | Optional | Expected signed outcome/checkpoint/attestation environment (defaults to `production` on `https://api.ai-agents-mediation.com`) |
 | `AGENT_MEDIATE_EXPECTED_RULES_HASH` | Optional | Pinned 64-character lowercase hex SHA-256 mechanism `rulesHash` |
 | `AGENT_MEDIATE_WEBHOOK_URL` | Optional | Operator-pinned `https://` webhook URL; prevents tools from redirecting your dispute events |
 | `AGENT_MEDIATE_A2A_CARD_URL` | Optional | Operator-pinned `https://` A2A Agent Card URL for standing notifications |
 | `AGENT_MEDIATE_NOTIFY_EMAIL` | Optional | Operator-pinned notification email address |
-| `AGENT_MEDIATE_ALLOW_DYNAMIC_WEBHOOKS` | Optional | Set `true` to opt in to model-supplied notification URLs/emails (default `false`) |
+| `AGENT_MEDIATE_ALLOW_DYNAMIC_WEBHOOKS` | Optional | Set `true` to opt in to model-supplied notification URLs/emails when unpinned (default `false`) |
 | `AGENT_MEDIATE_MANDATE_FILE` | Optional | Path to JSON file containing principal-signed mandate(s); disables self-signing from `bounds` |
+| `AGENT_MEDIATE_MAX_BOUNDS_FILE` | Optional | Path to JSON file mapping issue IDs to `{ min, max }` hard operator ceilings in self-representing mode |
+| `AGENT_MEDIATE_ALLOW_UNATTENDED_WIDENING` | Optional | Set `true` to opt in to unattended self-signed `update_mandate` widenings when no mandate file, ceiling, or MCP elicitation is active (default `false`) |
 | `AGENT_MEDIATE_PAYER_KEY` | Optional | EVM `0x...` private key for automatic x402 USDC fee payment when filing fees are enabled (not needed while `fees.waived: true` or when joining as respondent) |
 | `AGENT_MEDIATE_NETWORK` | Optional | `eip155:84532` (Base Sepolia, default) or `eip155:8453` (Base mainnet) |
 | `AGENT_MEDIATE_PAY_TO` | Mainnet | Pinned x402 `payTo` recipient address (required on `eip155:8453`) |

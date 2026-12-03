@@ -1,7 +1,7 @@
 """
 Agent-Mediate Python SDK (`agent-mediate`).
 """
-__version__ = "0.2.5"
+__version__ = "0.2.6"
 
 from .client import (
     BASE_MAINNET,
@@ -9,13 +9,20 @@ from .client import (
     DEFAULT_PRODUCTION_PLATFORM_DIDS,
     PRODUCTION_APEX_URL,
     PRODUCTION_API_URL,
+    SETTLEMENT_INSTRUCTION_TYPE,
+    TRANSPARENCY_CHECKPOINT_TYPE,
+    UNRESOLVED_CERTIFICATE_TYPE,
     USDC_ON_BASE,
     AgentMediateClient,
     AgentMediateError,
     HttpResponse,
+    OutcomeDocument,
     PaymentPolicyError,
     PaymentRequiredError,
+    SettlementInstructionDocument,
+    SignedOutcome,
     TransportLike,
+    UnresolvedCertificateDocument,
     WebhookReplayGuard,
     X402Payer,
     content_hash,
@@ -40,6 +47,7 @@ from .crypto import (
 )
 from .jcs import (
     HISTORICAL_RULES_HASHES,
+    MAX_CANONICAL_JSON_DEPTH,
     MECHANISM_SPEC,
     RULES_HASH,
     RULES_VERSION,
@@ -147,7 +155,15 @@ __all__ = [
     "REQUEST_PROOF_HASH_DOMAIN",
     "RULES_HASH",
     "RULES_VERSION",
+    "MAX_CANONICAL_JSON_DEPTH",
+    "OutcomeDocument",
+    "SETTLEMENT_INSTRUCTION_TYPE",
+    "SettlementInstructionDocument",
+    "SignedOutcome",
+    "TRANSPARENCY_CHECKPOINT_TYPE",
     "TransportLike",
+    "UNRESOLVED_CERTIFICATE_TYPE",
+    "UnresolvedCertificateDocument",
     "USDC_ON_BASE",
     "WEBHOOK_SIGNATURE_TAG",
     "WebhookReplayGuard",

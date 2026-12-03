@@ -107,7 +107,7 @@ const exec = await client.waitFor(
   disputeId,
   (v) => v.status !== "BARGAINING" && (v.status !== "EXECUTION_PENDING" || v.execution?.proofs.respondent !== null),
 );
-if (exec.view.status === "EXECUTION_PENDING" && exec.view.execution?.confirmed.claimant === null) {
+if (exec.view.status === "EXECUTION_PENDING" && exec.view.nextActions.includes("confirm_execution")) {
   await client.confirmExecution(disputeId);
 }
 

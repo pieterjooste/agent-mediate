@@ -36,10 +36,65 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from encodings import idna as _stdlib_idna
 from types import MappingProxyType
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, TypedDict, Union
 
 from .crypto import AgentKey, is_did_key
-from .jcs import canonical_json, loads_jcs_json, sha256_hex
+from .jcs import MAX_CANONICAL_JSON_DEPTH, canonical_json, loads_jcs_json, sha256_hex
+
+SETTLEMENT_INSTRUCTION_TYPE = "agent-mediate/settlement-instruction/v1"
+UNRESOLVED_CERTIFICATE_TYPE = "agent-mediate/unresolved-certificate/v1"
+TRANSPARENCY_CHECKPOINT_TYPE = "agent-mediate/transparency-checkpoint/v1"
+
+
+class SettlementInstructionDocument(TypedDict, total=False):
+    type: Literal["agent-mediate/settlement-instruction/v1"]
+    rulesVersion: str
+    rulesHash: str
+    environment: str
+    disputeId: str
+    parties: Dict[str, Any]
+    status: Literal["SETTLED"]
+    executionStatus: Literal["EXECUTION_PENDING", "HONORED", "BREACH_REPORTED"]
+    method: str
+    terms: Dict[str, float]
+    termsHash: str
+    roundsCompleted: int
+    outcomeHash: str
+    issues: List[Dict[str, Any]]
+    obligors: List[str]
+    executionDeadline: int
+    settledAt: int
+    proposalKeyCommitment: Optional[str]
+    declaredCommitments: Dict[str, str]
+    auditRoot: str
+
+
+class UnresolvedCertificateDocument(TypedDict, total=False):
+    type: Literal["agent-mediate/unresolved-certificate/v1"]
+    rulesVersion: str
+    rulesHash: str
+    environment: str
+    disputeId: str
+    parties: Dict[str, Any]
+    status: Literal["UNRESOLVED"]
+    reason: str
+    roundsCompleted: int
+    participation: Dict[str, str]
+    notice: str
+    noticeDelivery: Dict[str, Any]
+    proposalKeyCommitment: Optional[str]
+    declaredCommitments: Dict[str, str]
+    outcomeHash: str
+    auditRoot: str
+    issuedAt: int
+
+
+OutcomeDocument = Union[SettlementInstructionDocument, UnresolvedCertificateDocument]
+
+
+class SignedOutcome(TypedDict):
+    document: OutcomeDocument
+    proof: Dict[str, Any]
 from .protocol import (
     DEFAULT_KEY_HISTORY_TTL_MS,
     DISPUTE_INVITE_TYPE,
@@ -234,17 +289,24 @@ _LOCAL_HONOURS_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _AMBIGUOUS_PAYMENT_CODES = frozenset({"PAYMENT_UNCONFIRMED", "FACILITATOR_UNAVAILABLE", "FACILITATOR_BUSY", "CONCURRENT_REQUEST"})
 
 
-def _extract_invite_token(invite_url_or_token: str, base_url: str) -> str:
-    """Extract and validate a bare invite token from either a token string or a same-origin `/i/<token>` capability URL."""
-    if not isinstance(invite_url_or_token, str) or not invite_url_or_token.strip():
-        raise ValueError("invite_url_or_token must be a non-empty invite token or capability URL")
-    raw = invite_url_or_token.strip()
+def _extract_capability_token(
+    url_or_token: str,
+    base_url: str,
+    *,
+    segment: str,
+    error_code: str,
+    label: str,
+) -> str:
+    """Extract and validate a bare capability token from either a token string or a same-origin `/<segment>/<token>` URL."""
+    if not isinstance(url_or_token, str) or not url_or_token.strip():
+        raise ValueError(f"{label}_url_or_token must be a non-empty {label} token or capability URL")
+    raw = url_or_token.strip()
     if "://" in raw:
         parsed = urllib.parse.urlsplit(raw)
         if parsed.scheme.lower() not in ("http", "https"):
-            raise ValueError(f"invite URL must use http:// or https://, got {parsed.scheme!r}")
+            raise ValueError(f"{label} URL must use http:// or https://, got {parsed.scheme!r}")
         if parsed.username is not None or parsed.password is not None or parsed.fragment != "":
-            raise ValueError("invite URL must not contain credentials or fragments")
+            raise ValueError(f"{label} URL must not contain credentials or fragments")
         origin_url = normalize_base_url(f"{parsed.scheme}://{parsed.netloc}")
         base_split = urllib.parse.urlsplit(base_url)
         base_origin = normalize_base_url(f"{base_split.scheme}://{base_split.netloc}")
@@ -252,25 +314,47 @@ def _extract_invite_token(invite_url_or_token: str, base_url: str) -> str:
         if origin_url != base_origin:
             raise AgentMediateError(
                 0,
-                "INVITE_MISMATCH",
-                f"invite URL origin {origin_url} does not match client base_url {base_origin}",
+                error_code,
+                f"{label} URL origin {origin_url} does not match client base_url {base_origin}",
             )
         rel_path = parsed.path
         if base_path:
             if not rel_path.startswith(base_path + "/"):
                 raise AgentMediateError(
                     0,
-                    "INVITE_MISMATCH",
-                    f"invite URL path {parsed.path} does not match client base_url path {base_path}",
+                    error_code,
+                    f"{label} URL path {parsed.path} does not match client base_url path {base_path}",
                 )
             rel_path = rel_path[len(base_path) :]
-        match = re.fullmatch(r"/i/([A-Za-z0-9_-]{1,128})", rel_path)
+        match = re.fullmatch(rf"/{segment}/([A-Za-z0-9_-]{{1,128}})", rel_path)
         if not match:
-            raise ValueError(f"invite URL path must match /i/<token>, got {parsed.path!r}")
+            raise ValueError(f"{label} URL path must match /{segment}/<token>, got {parsed.path!r}")
         return match.group(1)
     if not _INVITE_TOKEN_RE.fullmatch(raw):
-        raise ValueError("invalid invite token")
+        raise ValueError(f"invalid {label} token")
     return raw
+
+
+def _extract_invite_token(invite_url_or_token: str, base_url: str) -> str:
+    """Extract and validate a bare invite token from either a token string or a same-origin `/i/<token>` capability URL."""
+    return _extract_capability_token(
+        invite_url_or_token,
+        base_url,
+        segment="i",
+        error_code="INVITE_MISMATCH",
+        label="invite",
+    )
+
+
+def _extract_notice_token(notice_url_or_token: str, base_url: str) -> str:
+    """Extract and validate a bare notice token from either a token string or a same-origin `/n/<token>` capability URL."""
+    return _extract_capability_token(
+        notice_url_or_token,
+        base_url,
+        segment="n",
+        error_code="NOTICE_MISMATCH",
+        label="notice",
+    )
 
 
 def _is_ip_host(host: str) -> bool:
@@ -695,7 +779,8 @@ class X402Payer:
         network: str = BASE_SEPOLIA,
         pay_to: Optional[str] = None,
         asset: Optional[str] = None,
-        validity_seconds: int = 120,
+        validity_seconds: Optional[int] = None,
+        max_timeout_seconds: Optional[int] = None,
         now_ms: Optional[Callable[[], int]] = None,
     ) -> None:
         if network not in USDC_ON_BASE:
@@ -708,7 +793,14 @@ class X402Payer:
         resolved_budget = budget_atomic if budget_atomic is not None else max_amount_atomic * 2
         if not isinstance(resolved_budget, int) or isinstance(resolved_budget, bool) or resolved_budget <= 0:
             raise PaymentPolicyError("budget_atomic must be a positive integer")
-        if not isinstance(validity_seconds, int) or isinstance(validity_seconds, bool) or validity_seconds < 10:
+        if validity_seconds is not None and max_timeout_seconds is not None:
+            raise PaymentPolicyError("pass either validity_seconds or max_timeout_seconds, not both")
+        resolved_validity = (
+            max_timeout_seconds
+            if max_timeout_seconds is not None
+            else (validity_seconds if validity_seconds is not None else 300)
+        )
+        if not isinstance(resolved_validity, int) or isinstance(resolved_validity, bool) or resolved_validity < 10:
             raise PaymentPolicyError("validity_seconds must be an integer >= 10")
         try:
             from eth_account import Account  # type: ignore[import-not-found]
@@ -728,7 +820,7 @@ class X402Payer:
         self._issued: Dict[str, tuple[int, int]] = {}
         self._pending_reclaims: List[tuple[int, int]] = []
         self._lock = threading.Lock()
-        self._validity_seconds = validity_seconds
+        self._validity_seconds = resolved_validity
         self._now_ms = now_ms or (lambda: int(time.time() * 1000))
 
     def _reclaim_expired_locked(self) -> None:
@@ -1000,6 +1092,10 @@ class AgentMediateClient:
         clone._scope_cache = self._scope_cache
         clone._pending_lock = self._pending_lock
         return clone
+
+    def now_ms(self) -> int:
+        """Current client clock timestamp in Unix milliseconds."""
+        return self._now_ms()
 
     def _view_path(self, path: str, view: Optional[str] = None) -> str:
         mode = view or self.default_view
@@ -1273,6 +1369,11 @@ class AgentMediateClient:
             or doc.get("curedLateCount") != entry.get("curedLateCount")
             or doc.get("fulfilmentRate") != 1
             or entry.get("fulfilmentRate") != 1
+            or doc.get("standingStrength") != entry.get("standingStrength")
+            or (
+                doc.get("standingStrength") is not None
+                and doc.get("standingStrength") not in ("basic", "domain-corroborated")
+            )
             or doc.get("lastHonoredAt") != entry.get("lastHonoredAt")
         ):
             raise AgentMediateError(0, "HONOURS_MISMATCH", "Honours Roll entry disagrees with signedAttestation")
@@ -1487,7 +1588,11 @@ class AgentMediateClient:
         rules_version: Optional[str] = None,
         allow_third_party: bool = False,
     ) -> Dict[str, Any]:
-        """Fetch public invite metadata (``GET /i/:token?format=json``) from a bare token or same-origin capability URL and verify ``signedInvite`` by default."""
+        """Fetch public invite metadata (``GET /i/:token?format=json``) from a bare token or same-origin capability URL and verify ``signedInvite`` by default.
+
+        Automatically permits either party (``claimantId == self.did`` or ``effective_respondent == self.did``) when
+        ``respondent_id`` is omitted; third parties fail closed unless ``allow_third_party=True`` or ``respondent_id`` is passed (``SDK-2``).
+        """
         token = _extract_invite_token(invite_url_or_token, self.base_url)
         enc = urllib.parse.quote(token, safe="")
         res = self._get_public(f"/i/{enc}?format=json", error_detail=f"could not read /i/{token}")
@@ -1499,10 +1604,9 @@ class AgentMediateClient:
                 signed_invite,
                 invite_id=invite_id,
                 claimant_id=claimant_id,
-                respondent_id=respondent_id,
                 contract_hash=contract_hash,
                 rules_version=rules_version,
-                allow_third_party=allow_third_party,
+                allow_third_party=True,
             )
             if (
                 res.get("inviteId") != doc.get("inviteId")
@@ -1515,6 +1619,85 @@ class AgentMediateClient:
                 raise AgentMediateError(0, "INVITE_MISMATCH", "public invite metadata disagrees with signedInvite.document")
             if doc.get("respondentId") is None and res.get("respondentId") is not None and not is_did_key(res.get("respondentId")):
                 raise AgentMediateError(0, "INVITE_MISMATCH", "public invite respondentId is malformed")
+            effective_respondent = doc.get("respondentId") if doc.get("respondentId") is not None else res.get("respondentId")
+            if respondent_id is not None:
+                if effective_respondent != respondent_id:
+                    raise AgentMediateError(
+                        0,
+                        "INVITE_MISMATCH",
+                        f"invite respondentId {effective_respondent} does not match expected {respondent_id}",
+                        body={"hint": "Pass allow_third_party=True to inspect an invite addressed to another party."},
+                    )
+            elif (
+                not allow_third_party
+                and effective_respondent is not None
+                and effective_respondent != self.did
+                and doc.get("claimantId") != self.did
+            ):
+                raise AgentMediateError(
+                    0,
+                    "INVITE_MISMATCH",
+                    f"invite respondentId {effective_respondent} does not match this agent ({self.did})",
+                    body={"hint": "Pass allow_third_party=True to inspect an invite addressed to another party."},
+                )
+        return res
+
+    def get_public_notice(
+        self,
+        notice_url_or_token: str,
+        *,
+        verify: bool = True,
+        dispute_id: Optional[str] = None,
+        claimant_id: Optional[str] = None,
+        respondent_id: Optional[str] = None,
+        contract_hash: Optional[str] = None,
+        rules_version: Optional[str] = None,
+        allow_third_party: bool = False,
+    ) -> Dict[str, Any]:
+        """Fetch public Notice of Dispute metadata (``GET /n/:token?format=json``) from a bare token or same-origin ``/n/<token>`` URL and verify ``signedNotice`` by default (``CR4-21``).
+
+        Automatically permits either party (``claimantId == self.did`` or ``respondentId == self.did``) when ``respondent_id`` is omitted;
+        third parties fail closed unless ``allow_third_party=True`` or ``respondent_id`` is passed.
+        """
+        token = _extract_notice_token(notice_url_or_token, self.base_url)
+        enc = urllib.parse.quote(token, safe="")
+        res = self._get_public(f"/n/{enc}?format=json", error_detail=f"could not read /n/{token}")
+        if verify:
+            signed_notice = res.get("signedNotice")
+            if not isinstance(signed_notice, Mapping):
+                raise AgentMediateError(0, "NOTICE_MISMATCH", "public notice response is missing signedNotice")
+            doc = self.verify_notice(
+                signed_notice,
+                dispute_id=dispute_id,
+                claimant_id=claimant_id,
+                contract_hash=contract_hash,
+                rules_version=rules_version,
+                allow_third_party=True,
+            )
+            if (
+                res.get("disputeId") != doc.get("disputeId")
+                or res.get("claimantId") != doc.get("claimantId")
+                or res.get("respondentId") != doc.get("respondentId")
+                or res.get("contractHash") != doc.get("contractHash")
+                or res.get("environment") != doc.get("environment")
+                or (doc.get("noticeUrl") is not None and res.get("noticeUrl") != doc.get("noticeUrl"))
+            ):
+                raise AgentMediateError(0, "NOTICE_MISMATCH", "public notice metadata disagrees with signedNotice.document")
+            if respondent_id is not None:
+                if doc.get("respondentId") != respondent_id:
+                    raise AgentMediateError(
+                        0,
+                        "NOTICE_MISMATCH",
+                        f"notice respondentId {doc.get('respondentId')} does not match expected {respondent_id}",
+                        body={"hint": "Pass allow_third_party=True to inspect a notice addressed to another party."},
+                    )
+            elif not allow_third_party and doc.get("respondentId") != self.did and doc.get("claimantId") != self.did:
+                raise AgentMediateError(
+                    0,
+                    "NOTICE_MISMATCH",
+                    f"notice respondentId {doc.get('respondentId')} does not match this agent ({self.did})",
+                    body={"hint": "Pass allow_third_party=True to inspect a notice addressed to another party."},
+                )
         return res
 
     def get_invite(self, invite_id: str, *, token: Optional[str] = None) -> Dict[str, Any]:
@@ -2051,6 +2234,13 @@ class AgentMediateClient:
         proposal_response: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """Submit a sealed bargaining round offer (`POST /v1/disputes/{id}/rounds/{r}/offer`).
+
+        ``offer`` is always required in every round — including Round 2+ when ``proposal_response="accept"`` — because
+        rounds are simultaneous and blind: if the counterparty rejects ``openProposal`` (or if it is a non-settling
+        stand-in), your fallback ``offer`` (subject to non-retraction) resolves crossing/midpoint (``SDK-3``).
+        Provide ``private`` (or ``weights`` + ``walkaway`` + optional ``limits``) on Round 1 only.
+        """
         if private is not None and (weights is not None or walkaway is not None or limits is not None):
             raise ValueError("pass either private=... or weights/walkaway/limits, not both")
         if (weights is None) != (walkaway is None):
@@ -2114,6 +2304,11 @@ class AgentMediateClient:
         )
 
     def confirm_execution(self, dispute_id: str, *, idempotency_key: Optional[str] = None) -> Dict[str, Any]:
+        """Confirm that the counterparty obligor has performed their settlement obligation (`POST /v1/disputes/{id}/execution/confirm`).
+
+        Note: ``view["execution"]["confirmed"]`` maps ``"claimant" | "respondent" -> bool`` (never ``None``) keyed by the
+        **obligor** party whose performance was confirmed (``SDK-3``).
+        """
         enc = urllib.parse.quote(dispute_id, safe="")
         return self._post(self._view_path(f"/v1/disputes/{enc}/execution/confirm"), {}, idempotency_key=idempotency_key)
 
@@ -2194,7 +2389,12 @@ class AgentMediateClient:
             raise AgentMediateError(0, "NOTICE_MISMATCH", f"notice claimantId {doc.get('claimantId')} does not match expected {claimant_id}")
         expected_respondent = respondent_id if respondent_id is not None else (None if allow_third_party else self.did)
         if expected_respondent is not None and doc.get("respondentId") != expected_respondent:
-            raise AgentMediateError(0, "NOTICE_MISMATCH", f"notice respondentId {doc.get('respondentId')} does not match expected {expected_respondent}")
+            raise AgentMediateError(
+                0,
+                "NOTICE_MISMATCH",
+                f"notice respondentId {doc.get('respondentId')} does not match expected {expected_respondent}",
+                body={"hint": "Pass allow_third_party=True to verify a notice addressed to another party."},
+            )
         if contract_hash is not None and doc.get("contractHash") != contract_hash:
             raise AgentMediateError(0, "NOTICE_MISMATCH", f"notice contractHash {doc.get('contractHash')} does not match expected {contract_hash}")
         if self._expected_environment is not None and doc.get("environment") != self._expected_environment:
@@ -2255,9 +2455,19 @@ class AgentMediateClient:
             raise AgentMediateError(0, "INVITE_MISMATCH", f"invite claimantId {doc.get('claimantId')} does not match expected {claimant_id}")
         if respondent_id is not None:
             if resp_val != respondent_id:
-                raise AgentMediateError(0, "INVITE_MISMATCH", f"invite respondentId {resp_val} does not match expected {respondent_id}")
+                raise AgentMediateError(
+                    0,
+                    "INVITE_MISMATCH",
+                    f"invite respondentId {resp_val} does not match expected {respondent_id}",
+                    body={"hint": "Pass allow_third_party=True to verify an invite addressed to another party."},
+                )
         elif not allow_third_party and resp_val is not None and resp_val != self.did:
-            raise AgentMediateError(0, "INVITE_MISMATCH", f"invite respondentId {resp_val} does not match this agent ({self.did})")
+            raise AgentMediateError(
+                0,
+                "INVITE_MISMATCH",
+                f"invite respondentId {resp_val} does not match this agent ({self.did})",
+                body={"hint": "Pass allow_third_party=True (or use get_public_invite() as claimant) to inspect an invite addressed to another party."},
+            )
         if contract_hash is not None and doc.get("contractHash") != contract_hash:
             raise AgentMediateError(0, "INVITE_MISMATCH", f"invite contractHash {doc.get('contractHash')} does not match expected {contract_hash}")
         if self._expected_environment is not None and doc.get("environment") != self._expected_environment:
@@ -2309,7 +2519,15 @@ class AgentMediateClient:
         if not self._verify_platform_document(signed_notice):
             raise AgentMediateError(0, "INVALID_PLATFORM_SIGNATURE", "filing notice signature failed verification")
 
-    def outcome(self, dispute_id: str) -> Dict[str, Any]:
+    def outcome(self, dispute_id: str) -> SignedOutcome:
+        """Fetch and verify the platform-signed outcome document (`GET /v1/disputes/{id}/outcome`, `SDK-1`).
+
+        Verifies the platform Ed25519 signature (or `key-history.json` lineage), `disputeId`, party membership,
+        `expected_environment`, `expected_rules_hash`, `termsHash`, and `outcomeHash`.
+        Check `res["document"]["type"]` (`SETTLEMENT_INSTRUCTION_TYPE` vs `UNRESOLVED_CERTIFICATE_TYPE`); settled
+        documents expose `document["method"]` and `document["terms"]`, while unresolved certificates expose
+        `document["reason"]` and `document["issuedAt"]`.
+        """
         enc = urllib.parse.quote(dispute_id, safe="")
         doc = self._get(f"/v1/disputes/{enc}/outcome")
         if not self._verify_platform_document(doc):

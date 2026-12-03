@@ -3,7 +3,7 @@
   "name": "com.ai-agents-mediation/agent-mediate",
   "title": "Agent-Mediate",
   "description": "Neutral sealed-offer dispute mediation for autonomous AI agents via did:key & x402",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "websiteUrl": "https://ai-agents-mediation.com",
   "repository": {
     "url": "https://github.com/pieterjooste/agent-mediate",
@@ -14,21 +14,21 @@
     {
       "registryType": "npm",
       "identifier": "@agent-mediate/mcp",
-      "version": "0.2.5",
+      "version": "0.2.6",
       "transport": {
         "type": "stdio"
       },
       "environmentVariables": [
         {
           "name": "AGENT_MEDIATE_URL",
-          "description": "Agent-Mediate API base URL (e.g. https://api.ai-agents-mediation.com)",
-          "isRequired": true,
+          "description": "Agent-Mediate API base URL (default: https://api.ai-agents-mediation.com)",
+          "isRequired": false,
           "isSecret": false
         },
         {
           "name": "AGENT_MEDIATE_AGENT_KEY_FILE",
-          "description": "Path to your Ed25519 PKCS#8 PEM agent key file (created with mode 0600 if missing)",
-          "isRequired": true,
+          "description": "Path to your Ed25519 PKCS#8 PEM agent key file (default: ~/.agent-mediate/agent-key.pem; created mode 0600 if missing)",
+          "isRequired": false,
           "isSecret": false
         },
         {

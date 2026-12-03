@@ -280,7 +280,7 @@ export interface ExecutionState {
   /** Keyed by obligor: has the counterparty confirmed that obligor's performance? */
   confirmed: Record<Party, boolean>;
   /** Keyed by obligor: has the counterparty contested that obligor's performance? (MECH-2) */
-  contested?: Record<Party, { reason: string; at: number } | null>;
+  contested?: Record<Party, { reason: string; at: number; proofReplaced?: boolean } | null>;
   /** Optional post-settlement Pareto-superior package open for mutual acceptance before execution proof (MECH-10). */
   improvement?: ExecutionImprovement | null;
 }

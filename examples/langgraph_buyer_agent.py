@@ -95,6 +95,8 @@ class BuyerMediationTools:
         result = verify_clause(
             clause,
             expected_platform_did=self.platform_did,
+            expected_platform_base_url=self.base_url,
+            expected_rules_hash=RULES_HASH,
             expected_contract_hash=expected_contract_hash,
             claimant_id=self.agent_key.did,
             respondent_id=vendor_did,

@@ -2,8 +2,10 @@
 /**
  * stdio entry point.
  *
- *   AGENT_MEDIATE_URL             API base URL (required)
- *   AGENT_MEDIATE_AGENT_KEY_FILE  PKCS#8 PEM file with your Ed25519 agent key; created (mode 600) if missing
+ *   AGENT_MEDIATE_URL             API base URL (default: https://api.ai-agents-mediation.com)
+ *   AGENT_MEDIATE_AGENT_KEY_FILE  PKCS#8 PEM file with your Ed25519 agent key (default: ~/.agent-mediate/agent-key.pem;
+ *                                 created mode 0600 if missing, or falls back to an ephemeral in-memory key when the
+ *                                 default path is not writable and the variable was omitted)
  *   AGENT_MEDIATE_MANDATE_FILE    optional JSON file with a principal-signed mandate (or an array of them).
  *                                 When set, the server never self-signs mandates from `bounds` (security review H2)
  *   AGENT_MEDIATE_MAX_BOUNDS_FILE optional JSON file mapping issue IDs to `{ min, max }` operator hard ceilings in
@@ -59,9 +61,9 @@ if (cliArgs.includes("--help") || cliArgs.includes("-h")) {
     [
       formatCliUsage(),
       "",
-      "Required environment variables (MCP stdio server mode):",
-      "  AGENT_MEDIATE_URL                 API base URL (e.g. https://api.ai-agents-mediation.com)",
-      "  AGENT_MEDIATE_AGENT_KEY_FILE      PKCS#8 PEM Ed25519 key file (created with mode 0600 if missing)",
+      "Core environment variables (MCP stdio server mode — zero-env defaults apply when omitted):",
+      "  AGENT_MEDIATE_URL                 API base URL (default: https://api.ai-agents-mediation.com)",
+      "  AGENT_MEDIATE_AGENT_KEY_FILE      PKCS#8 PEM Ed25519 key file (default: ~/.agent-mediate/agent-key.pem; created mode 0600 if missing)",
       "",
       "Optional environment variables:",
       "  AGENT_MEDIATE_PLATFORM_DID        Pinned platform did:key (required on Base mainnet eip155:8453)",
@@ -103,47 +105,66 @@ const expandHome = (raw: string): string => {
   return raw;
 };
 
-const baseUrl = readEnv("AGENT_MEDIATE_URL") ?? fatal("AGENT_MEDIATE_URL is required");
-const keyFile = expandHome(readEnv("AGENT_MEDIATE_AGENT_KEY_FILE") ?? fatal("AGENT_MEDIATE_AGENT_KEY_FILE is required"));
-{
-  // CR-SDK-L8, SA2-MCP-L1 & CR3-SKILL-M1: expand `~/`, ensure parent dir exists (mode 0700, non-symlink),
+const baseUrl = readEnv("AGENT_MEDIATE_URL") ?? PRODUCTION_API_URL;
+const explicitKeyFile = readEnv("AGENT_MEDIATE_AGENT_KEY_FILE");
+const keyFile = expandHome(explicitKeyFile ?? join(homedir(), ".agent-mediate", "agent-key.pem"));
+const agentKey = (() => {
+  // CR-SDK-L8, SA2-MCP-L1, CR3-SKILL-M1 & CR4-08: expand `~/`, ensure parent dir exists (mode 0700, non-symlink),
   // create a missing key file atomically with O_CREAT | O_EXCL (mode 0600), and refuse symbolic links.
-  const parentDir = dirname(keyFile);
-  if (parentDir && parentDir !== ".") {
-    if (existsSync(parentDir)) {
-      if (lstatSync(parentDir).isSymbolicLink()) {
-        fatal(`AGENT_MEDIATE_AGENT_KEY_FILE parent directory (${parentDir}) must not be a symbolic link`);
-      }
-    } else {
-      mkdirSync(parentDir, { recursive: true, mode: 0o700 });
-      chmodSync(parentDir, 0o700);
-    }
-  }
-  const generated = generateAgentKey();
+  // When AGENT_MEDIATE_AGENT_KEY_FILE was omitted (zero-env startup, e.g. container inspection) and the default home
+  // directory is not writable (EROFS/EACCES/EPERM/ENOENT), warn on stderr and fall back to an ephemeral in-memory key.
+  const isReadonlyFallbackErr = (err: unknown): boolean => {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    return code === "EROFS" || code === "EACCES" || code === "EPERM" || code === "ENOENT";
+  };
   try {
-    writeFileSync(keyFile, generated.privateKey.export({ type: "pkcs8", format: "pem" }) as string, {
-      mode: 0o600,
-      flag: "wx",
-    });
-    chmodSync(keyFile, 0o600);
-    console.error(`agent-mediate-mcp: created a new agent key at ${keyFile} (${generated.did})`);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-    if (lstatSync(keyFile).isSymbolicLink()) {
-      fatal(`AGENT_MEDIATE_AGENT_KEY_FILE (${keyFile}) must not be a symbolic link`);
-    }
-    if (process.platform !== "win32") {
-      const mode = statSync(keyFile).mode & 0o777;
-      if ((mode & 0o077) !== 0) {
-        console.error(`agent-mediate-mcp: warning: ${keyFile} has permissive mode 0${mode.toString(8)} (expected 0600)`);
+    const parentDir = dirname(keyFile);
+    if (parentDir && parentDir !== ".") {
+      if (existsSync(parentDir)) {
+        if (lstatSync(parentDir).isSymbolicLink()) {
+          fatal(`AGENT_MEDIATE_AGENT_KEY_FILE parent directory (${parentDir}) must not be a symbolic link`);
+        }
+      } else {
+        mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+        chmodSync(parentDir, 0o700);
       }
     }
+    const generated = generateAgentKey();
+    try {
+      writeFileSync(keyFile, generated.privateKey.export({ type: "pkcs8", format: "pem" }) as string, {
+        mode: 0o600,
+        flag: "wx",
+      });
+      chmodSync(keyFile, 0o600);
+      console.error(`agent-mediate-mcp: created a new agent key at ${keyFile} (${generated.did})`);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      if (lstatSync(keyFile).isSymbolicLink()) {
+        fatal(`AGENT_MEDIATE_AGENT_KEY_FILE (${keyFile}) must not be a symbolic link`);
+      }
+      if (process.platform !== "win32") {
+        const mode = statSync(keyFile).mode & 0o777;
+        if ((mode & 0o077) !== 0) {
+          console.error(`agent-mediate-mcp: warning: ${keyFile} has permissive mode 0${mode.toString(8)} (expected 0600)`);
+        }
+      }
+    }
+  } catch (e) {
+    if (explicitKeyFile === undefined && isReadonlyFallbackErr(e)) {
+      const code = (e as NodeJS.ErrnoException).code ?? "ERR";
+      const ephemeral = generateAgentKey();
+      console.error(
+        `agent-mediate-mcp: warning: default key path ${keyFile} is not writable (${code}); using ephemeral in-memory key (${ephemeral.did}) — set AGENT_MEDIATE_AGENT_KEY_FILE for a persistent identity`,
+      );
+      return ephemeral;
+    }
+    throw e;
   }
-}
-if (lstatSync(keyFile).isSymbolicLink()) {
-  fatal(`AGENT_MEDIATE_AGENT_KEY_FILE (${keyFile}) must not be a symbolic link`);
-}
-const agentKey = agentKeyFromPem(readFileSync(keyFile, "utf8"));
+  if (lstatSync(keyFile).isSymbolicLink()) {
+    fatal(`AGENT_MEDIATE_AGENT_KEY_FILE (${keyFile}) must not be a symbolic link`);
+  }
+  return agentKeyFromPem(readFileSync(keyFile, "utf8"));
+})();
 
 const usdcAtomic = (name: string, fallback: string): bigint => {
   const v = readEnv(name) ?? fallback;

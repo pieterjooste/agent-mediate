@@ -1,5 +1,5 @@
 export * from "./types.ts";
-export { canonicalJson, contractHash, RULES_VERSION, sha256Hex } from "./canonical.ts";
+export { canonicalJson, contractHash, MAX_CANONICAL_JSON_DEPTH, RULES_VERSION, sha256Hex } from "./canonical.ts";
 
 /** Canonical public production API base URL. */
 export const PRODUCTION_API_URL = "https://api.ai-agents-mediation.com";
