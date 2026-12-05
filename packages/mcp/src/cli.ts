@@ -3,6 +3,7 @@
  *
  * Subcommands (invoked via `npx -y @agent-mediate/mcp <subcommand>`):
  *   - `init`            Generate/verify local 0600 Ed25519 key, emit pinned MCP config, optional `$0.00` Practice Bot smoke check
+ *   - `doctor`          Diagnose key permissions (0600), @target-uri signing, platformDid/rulesHash pins, /v1/platform clock skew, and optional --live Practice Bot round-trip
  *   - `sign-mandate`    Sign a principal-authorized `agent-mediate/mandate/v1` JSON file offline (for `AGENT_MEDIATE_MANDATE_FILE`)
  *   - `verify-mandate`  Verify Ed25519 signatures, expiry, and principal/agent bindings on a Mandate JSON file offline
  *   - `init-honours`    Generate & verify a W3C `did:web` (`/.well-known/did.json`) document for Settlement Honours Roll opt-in
@@ -28,14 +29,20 @@ import {
   didWebDocumentAuthorizesKey,
   didWebFromUrl,
   generateAgentKey,
+  HISTORICAL_RULES_HASHES,
   isDidKey,
+  MAX_CLOCK_SKEW_SECONDS,
   normalizeBaseUrl,
+  PRODUCTION_APEX_URL,
   PRODUCTION_API_URL,
   RULES_HASH,
   RULES_VERSION,
   signMandate,
+  signRequest,
   urlFromDidWeb,
+  verifyDisputeActionTarget,
   verifyMandateSignature,
+  verifyRequest,
   type AgentKey,
   type DidWebService,
   type Mandate,
@@ -45,6 +52,7 @@ import { MCP_VERSION, validateConfiguredMandates, validateMaxBoundsCeiling } fro
 export const MCP_CLI_VERSION = MCP_VERSION;
 export const CLI_SUBCOMMANDS: ReadonlySet<string> = new Set([
   "init",
+  "doctor",
   "sign-mandate",
   "verify-mandate",
   "init-honours",
@@ -301,6 +309,7 @@ export function formatCliUsage(): string {
     "",
     "Setup & Principal Authority CLI subcommands:",
     "  init            Create/load 0600 Ed25519 agent key, print pinned MCP config, optional --smoke Practice Bot run",
+    "  doctor          Diagnose local key mode, @target-uri signing, pins, /v1/platform clock skew, and --live Practice Bot",
     "  sign-mandate    Sign a principal-authorized agent-mediate/mandate/v1 JSON file offline (AGENT_MEDIATE_MANDATE_FILE)",
     "  verify-mandate  Verify signatures, expiry, and principal/agent bindings of a Mandate JSON file offline",
     "  init-honours    Generate & verify a W3C did:web (/.well-known/did.json) document for Honours Roll opt-in",
@@ -380,6 +389,27 @@ function subcommandHelp(sub: string): string {
         "  --out <path>            Write did.json atomically to a file",
         "  --json                  Emit machine-readable JSON output",
         "  -h, --help              Show this help",
+      ].join("\n");
+    case "doctor":
+      return [
+        "Usage: npx -y @agent-mediate/mcp doctor [options]",
+        "",
+        "Diagnose agent key permissions (0600), RFC 9421 @target-uri signing, platformDid & rulesHash pins,",
+        "clock skew against /v1/platform, and optional live $0.00 Practice Bot round-trip.",
+        "",
+        "Options:",
+        "  --key-file <path>              Agent Ed25519 PEM path (default: $AGENT_MEDIATE_AGENT_KEY_FILE or ~/.agent-mediate/agent-key.pem)",
+        `  --url <url>                    API base URL (default: $AGENT_MEDIATE_URL or ${PRODUCTION_API_URL})`,
+        "  --platform-did <did:key>       Expected platform did:key pin (default: $AGENT_MEDIATE_PLATFORM_DID or production pin)",
+        "  --expected-rules-hash <64-hex> Expected mechanism rulesHash pin (default: $AGENT_MEDIATE_EXPECTED_RULES_HASH or SDK RULES_HASH)",
+        "  --mandate-file <path>          Optional Mandate JSON file to validate",
+        "  --max-bounds-file <path>       Optional max-bounds ceiling JSON file to validate",
+        "  --allow-unpinned               Allow omitting --platform-did for custom local/staging servers",
+        "  --offline                      Skip /v1/platform reachability and clock-skew HTTP checks",
+        "  --live                         Run a live $0.00 Practice Bot mediation round-trip through HONORED",
+        "  --use-agent-key                Use the persisted agent key (instead of an ephemeral key) for --live",
+        "  --json                         Emit machine-readable JSON report",
+        "  -h, --help                     Show this help",
       ].join("\n");
     default:
       return formatCliUsage();
@@ -645,6 +675,422 @@ async function handleInit(args: string[], io: Required<Pick<CliIo, "stdout" | "s
   }
   io.stdout(lines.join("\n"));
   return 0;
+}
+
+export interface DoctorCheck {
+  id: string;
+  status: "ok" | "warn" | "fail" | "skip";
+  detail: string;
+  remediation?: string;
+}
+
+async function handleDoctor(
+  args: string[],
+  io: Required<Pick<CliIo, "stdout" | "stderr" | "env" | "now" | "homedir">> & Pick<CliIo, "fetchImpl">,
+): Promise<number> {
+  const { values } = parseArgs({
+    args,
+    allowPositionals: false,
+    options: {
+      "key-file": { type: "string" },
+      url: { type: "string" },
+      "platform-did": { type: "string" },
+      "expected-rules-hash": { type: "string" },
+      "mandate-file": { type: "string" },
+      "max-bounds-file": { type: "string" },
+      "allow-unpinned": { type: "boolean", default: false },
+      offline: { type: "boolean", default: false },
+      live: { type: "boolean", default: false },
+      "use-agent-key": { type: "boolean", default: false },
+      json: { type: "boolean", default: false },
+      help: { type: "boolean", short: "h", default: false },
+    },
+  });
+  if (values.help) {
+    io.stdout(subcommandHelp("doctor"));
+    return 0;
+  }
+  if (values.offline && values.live) {
+    throw new Error("cannot combine --offline and --live");
+  }
+
+  const home = io.homedir();
+  const checks: DoctorCheck[] = [];
+  const now = io.now();
+
+  // 1. Agent key file & POSIX 0600 permissions
+  const rawKeyPath = values["key-file"] ?? io.env.AGENT_MEDIATE_AGENT_KEY_FILE ?? join(home, ".agent-mediate", "agent-key.pem");
+  const keyFile = resolve(expandHomePath(rawKeyPath, home));
+  let loadedKey: AgentKey | null = null;
+  const parentDir = dirname(keyFile);
+  if (parentDir && existsSync(parentDir) && lstatSync(parentDir).isSymbolicLink()) {
+    checks.push({
+      id: "agent_key",
+      status: "fail",
+      detail: `Key parent directory ${parentDir} is a symbolic link`,
+      remediation: `Move your key into a real 0700 directory and set AGENT_MEDIATE_AGENT_KEY_FILE`,
+    });
+  } else if (!existsSync(keyFile)) {
+    checks.push({
+      id: "agent_key",
+      status: "fail",
+      detail: `Agent key file does not exist at ${keyFile}`,
+      remediation: `Run: npx -y @agent-mediate/mcp@${MCP_CLI_VERSION} init --key-file ${JSON.stringify(keyFile)}`,
+    });
+  } else {
+    const st = lstatSync(keyFile);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      checks.push({
+        id: "agent_key",
+        status: "fail",
+        detail: `Agent key path ${keyFile} is not a regular non-symlink file`,
+        remediation: `Replace ${keyFile} with a regular mode-0600 Ed25519 PKCS#8 PEM file`,
+      });
+    } else {
+      try {
+        loadedKey = agentKeyFromPem(readFileSync(keyFile, "utf8"));
+        const mode = process.platform !== "win32" ? st.mode & 0o777 : 0o600;
+        if (process.platform !== "win32" && (mode & 0o077) !== 0) {
+          checks.push({
+            id: "agent_key",
+            status: "fail",
+            detail: `Valid key (${loadedKey.did}) at ${keyFile} has permissive mode 0${mode.toString(8)} (expected 0600)`,
+            remediation: `Run: chmod 0600 ${JSON.stringify(keyFile)}`,
+          });
+        } else {
+          checks.push({
+            id: "agent_key",
+            status: "ok",
+            detail: `Valid Ed25519 key (${loadedKey.did}) at ${keyFile} (mode 0600)`,
+          });
+        }
+      } catch (err) {
+        checks.push({
+          id: "agent_key",
+          status: "fail",
+          detail: `Failed to parse Ed25519 PKCS#8 PEM at ${keyFile}: ${(err as Error).message}`,
+          remediation: `Regenerate or point --key-file to a valid Ed25519 PKCS#8 PEM (npx -y @agent-mediate/mcp@${MCP_CLI_VERSION} init)`,
+        });
+      }
+    }
+  }
+
+  // 2. URL canonicalization & RFC 9421 @target-uri signing match
+  const rawUrl = (values.url ?? io.env.AGENT_MEDIATE_URL ?? PRODUCTION_API_URL).trim();
+  let baseUrl: string | null = null;
+  try {
+    baseUrl = normalizeBaseUrl(rawUrl);
+    const signKey = loadedKey ?? generateAgentKey();
+    const targetUri = `${baseUrl}/v1/disputes`;
+    const body = '{"probe":true}';
+    const idem = "idem_doctor_probe_01";
+    const signedHeaders = signRequest({
+      method: "POST",
+      targetUri,
+      headers: { "idempotency-key": idem },
+      body,
+      key: signKey,
+      created: Math.floor(now / 1000),
+      nonce: `doctor_${randomBytes(12).toString("hex")}`,
+    });
+    const allHeaders: Record<string, string> = { ...signedHeaders, "idempotency-key": idem };
+    const verified = verifyRequest({
+      method: "POST",
+      targetUri,
+      header: (n) => allHeaders[n.toLowerCase()] ?? null,
+      body,
+      now,
+    });
+    const targetCheck = verified.ok
+      ? verifyDisputeActionTarget(verified.proof, {
+          expectedDisputeId: "dsp_doctor_probe",
+          expectedAction: "file_dispute",
+          expectedBaseUrl: baseUrl,
+        })
+      : { ok: false as const, reason: verified.reason };
+    if (!verified.ok || !targetCheck.ok) {
+      checks.push({
+        id: "target_uri_signing",
+        status: "fail",
+        detail: `RFC 9421 @target-uri self-check failed: ${!verified.ok ? verified.reason : !targetCheck.ok ? targetCheck.reason : "unknown"}`,
+        remediation: `Ensure AGENT_MEDIATE_URL=${PRODUCTION_API_URL} with no trailing slash or path mismatch`,
+      });
+    } else if (rawUrl.replace(/\/+$/, "") === PRODUCTION_APEX_URL || (rawUrl !== baseUrl && rawUrl.endsWith("/"))) {
+      checks.push({
+        id: "target_uri_signing",
+        status: "warn",
+        detail: `Configured URL "${rawUrl}" normalizes to "${baseUrl}" (raw HTTP callers signing "${rawUrl}" would hit 308 or @target-uri mismatch); RFC 9421 self-check passed`,
+        remediation: `Set AGENT_MEDIATE_URL=${baseUrl}`,
+      });
+    } else {
+      checks.push({
+        id: "target_uri_signing",
+        status: "ok",
+        detail: `Canonical baseUrl ${baseUrl} & RFC 9421 @target-uri Ed25519 signature self-check passed`,
+      });
+    }
+  } catch (err) {
+    checks.push({
+      id: "target_uri_signing",
+      status: "fail",
+      detail: `Invalid API URL "${rawUrl}": ${(err as Error).message}`,
+      remediation: `Set AGENT_MEDIATE_URL=${PRODUCTION_API_URL}`,
+    });
+  }
+
+  // 3. Platform DID, RulesHash & Mandate/Ceiling pins
+  const allowUnpinned = values["allow-unpinned"] || io.env.AGENT_MEDIATE_ALLOW_UNPINNED_PLATFORM_DID === "true";
+  const rawPlatformDid = values["platform-did"] ?? io.env.AGENT_MEDIATE_PLATFORM_DID ?? (baseUrl ? DEFAULT_PRODUCTION_PLATFORM_DIDS[baseUrl] : undefined);
+  const rawExpectedRulesHash = values["expected-rules-hash"] ?? io.env.AGENT_MEDIATE_EXPECTED_RULES_HASH;
+  let effectivePlatformDid: string | undefined;
+  let effectiveRulesHash: string = RULES_HASH;
+
+  if (rawPlatformDid !== undefined && !isDidKey(rawPlatformDid)) {
+    checks.push({
+      id: "platform_did_pin",
+      status: "fail",
+      detail: `Pinned platformDid "${rawPlatformDid}" is not a valid Ed25519 did:key`,
+      remediation: `Set AGENT_MEDIATE_PLATFORM_DID=${DEFAULT_PRODUCTION_PLATFORM_DIDS[PRODUCTION_API_URL]}`,
+    });
+  } else if (!rawPlatformDid && !allowUnpinned) {
+    checks.push({
+      id: "platform_did_pin",
+      status: "fail",
+      detail: `No platformDid pinned for custom URL ${baseUrl ?? rawUrl}`,
+      remediation: `Pass --platform-did <did:key> (from ${baseUrl ?? rawUrl}/v1/platform) or --allow-unpinned for local dev`,
+    });
+  } else {
+    effectivePlatformDid = rawPlatformDid;
+    checks.push({
+      id: "platform_did_pin",
+      status: effectivePlatformDid ? "ok" : "warn",
+      detail: effectivePlatformDid ? `Pinned platformDid: ${effectivePlatformDid}` : `Unpinned platformDid (--allow-unpinned enabled)`,
+      ...(effectivePlatformDid ? {} : { remediation: `Pin AGENT_MEDIATE_PLATFORM_DID=<did:key> before production use` }),
+    });
+  }
+
+  if (rawExpectedRulesHash !== undefined && !/^[a-f0-9]{64}$/.test(rawExpectedRulesHash)) {
+    checks.push({
+      id: "rules_hash_pin",
+      status: "fail",
+      detail: `Expected rulesHash "${rawExpectedRulesHash}" is not a 64-char lowercase hex SHA-256`,
+      remediation: `Set AGENT_MEDIATE_EXPECTED_RULES_HASH=${RULES_HASH}`,
+    });
+  } else if (rawExpectedRulesHash !== undefined && rawExpectedRulesHash !== RULES_HASH) {
+    effectiveRulesHash = rawExpectedRulesHash;
+    const histVer = Object.entries(HISTORICAL_RULES_HASHES).find(([, h]) => h === rawExpectedRulesHash)?.[0];
+    checks.push({
+      id: "rules_hash_pin",
+      status: "warn",
+      detail: `Pinned rulesHash (${rawExpectedRulesHash}${histVer ? `, historical v${histVer}` : ""}) differs from local SDK RULES_HASH v${RULES_VERSION} (${RULES_HASH})`,
+      remediation: `Update AGENT_MEDIATE_EXPECTED_RULES_HASH=${RULES_HASH} or upgrade @agent-mediate/mcp to match the server`,
+    });
+  } else {
+    checks.push({
+      id: "rules_hash_pin",
+      status: "ok",
+      detail: `Rules pin v${RULES_VERSION} (${RULES_HASH})`,
+    });
+  }
+
+  const rawMandateFile = values["mandate-file"] ?? io.env.AGENT_MEDIATE_MANDATE_FILE;
+  if (rawMandateFile) {
+    const mPath = resolve(expandHomePath(rawMandateFile, home));
+    try {
+      const parsed = JSON.parse(readFileSafeNoSymlink(mPath, "mandate file")) as Mandate | Mandate[];
+      const list = Array.isArray(parsed) ? parsed : [parsed];
+      if (loadedKey) {
+        validateConfiguredMandates(list, loadedKey.did, now);
+      } else {
+        for (const m of list) {
+          if (!verifyMandateSignature(m)) throw new Error(`mandate ${String(m?.id)} has an invalid signature`);
+        }
+      }
+      checks.push({ id: "mandate_file", status: "ok", detail: `Validated ${list.length} principal mandate(s) in ${mPath}` });
+    } catch (err) {
+      checks.push({
+        id: "mandate_file",
+        status: "fail",
+        detail: `Invalid AGENT_MEDIATE_MANDATE_FILE (${mPath}): ${(err as Error).message}`,
+        remediation: `Re-sign with: npx -y @agent-mediate/mcp@${MCP_CLI_VERSION} sign-mandate --out ${JSON.stringify(mPath)}`,
+      });
+    }
+  }
+
+  const rawMaxBounds = values["max-bounds-file"] ?? io.env.AGENT_MEDIATE_MAX_BOUNDS_FILE;
+  if (rawMaxBounds) {
+    const bPath = resolve(expandHomePath(rawMaxBounds, home));
+    try {
+      validateMaxBoundsCeiling(JSON.parse(readFileSafeNoSymlink(bPath, "max-bounds file")));
+      checks.push({ id: "max_bounds_file", status: "ok", detail: `Validated max-bounds ceiling in ${bPath}` });
+    } catch (err) {
+      checks.push({
+        id: "max_bounds_file",
+        status: "fail",
+        detail: `Invalid AGENT_MEDIATE_MAX_BOUNDS_FILE (${bPath}): ${(err as Error).message}`,
+        remediation: `Ensure ${bPath} is a JSON object mapping issue IDs to finite { "min": number, "max": number }`,
+      });
+    }
+  }
+
+  // 4. Online /v1/platform reachability, remote pin verification & RFC 9421 clock-skew check
+  const f = io.fetchImpl ?? globalThis.fetch;
+  if (values.offline || !baseUrl) {
+    checks.push({
+      id: "platform_and_clock",
+      status: "skip",
+      detail: values.offline ? "Skipped /v1/platform & clock-skew check (--offline)" : "Skipped /v1/platform check due to invalid URL",
+    });
+  } else {
+    try {
+      const startedReq = io.now();
+      const res = await f(`${baseUrl}/v1/platform`, { headers: { accept: "application/json" } });
+      const endedReq = io.now();
+      if (!res.ok) {
+        checks.push({
+          id: "platform_and_clock",
+          status: "fail",
+          detail: `GET ${baseUrl}/v1/platform returned HTTP ${res.status}`,
+          remediation: `Check network/firewall access to ${baseUrl}/v1/platform`,
+        });
+      } else {
+        const body = (await res.json()) as { did?: string; rulesVersion?: string; rulesHash?: string; practiceBot?: { did?: string } };
+        const remoteDid = body.did;
+        const remoteRulesHash = body.rulesHash;
+        if (effectivePlatformDid && remoteDid !== effectivePlatformDid) {
+          checks.push({
+            id: "platform_remote_pins",
+            status: "fail",
+            detail: `/v1/platform reported did ${String(remoteDid)}, expected pinned ${effectivePlatformDid}`,
+            remediation: `Verify /.well-known/key-history.json and update AGENT_MEDIATE_PLATFORM_DID=${String(remoteDid)} if rotated`,
+          });
+        } else if (remoteRulesHash && remoteRulesHash !== effectiveRulesHash) {
+          checks.push({
+            id: "platform_remote_pins",
+            status: "fail",
+            detail: `/v1/platform reported rulesHash ${remoteRulesHash} (v${String(body.rulesVersion)}), expected ${effectiveRulesHash}`,
+            remediation: `Upgrade @agent-mediate/mcp@latest and update AGENT_MEDIATE_EXPECTED_RULES_HASH=${remoteRulesHash}`,
+          });
+        } else {
+          checks.push({
+            id: "platform_remote_pins",
+            status: "ok",
+            detail: `/v1/platform verified (did=${String(remoteDid)}, rules=v${String(body.rulesVersion)})`,
+          });
+        }
+
+        const dateHdr = res.headers.get("date");
+        const ageHdr = res.headers.get("age");
+        if (dateHdr) {
+          const parsedDateMs = Date.parse(dateHdr);
+          const ageMs = ageHdr && /^\d+$/.test(ageHdr.trim()) ? Number(ageHdr.trim()) * 1_000 : 0;
+          if (Number.isFinite(parsedDateMs)) {
+            const localMidMs = Math.round((startedReq + endedReq) / 2);
+            const skewSec = Math.round(Math.abs(localMidMs - (parsedDateMs + ageMs)) / 1_000);
+            if (skewSec > MAX_CLOCK_SKEW_SECONDS) {
+              checks.push({
+                id: "clock_skew",
+                status: "fail",
+                detail: `Local clock skew is ~${skewSec}s vs /v1/platform Date header (exceeds ±${MAX_CLOCK_SKEW_SECONDS}s RFC 9421 limit)`,
+                remediation: `Sync system NTP clock (e.g. sudo sntp -sS time.apple.com or timedatectl set-ntp true)`,
+              });
+            } else if (skewSec > 60) {
+              checks.push({
+                id: "clock_skew",
+                status: "warn",
+                detail: `Local clock skew is ~${skewSec}s vs /v1/platform (within ±${MAX_CLOCK_SKEW_SECONDS}s limit, but > 60s)`,
+                remediation: `Sync system NTP clock so signed requests do not drift past ±${MAX_CLOCK_SKEW_SECONDS}s`,
+              });
+            } else {
+              checks.push({
+                id: "clock_skew",
+                status: "ok",
+                detail: `Clock skew ~${skewSec}s vs /v1/platform (limit ±${MAX_CLOCK_SKEW_SECONDS}s)`,
+              });
+            }
+          }
+        } else {
+          checks.push({
+            id: "clock_skew",
+            status: "skip",
+            detail: `/v1/platform response omitted HTTP Date header`,
+          });
+        }
+      }
+    } catch (err) {
+      checks.push({
+        id: "platform_and_clock",
+        status: "fail",
+        detail: `Failed to reach ${baseUrl}/v1/platform: ${(err as Error).message}`,
+        remediation: `Verify outbound HTTPS connectivity to ${baseUrl} (or pass --offline for local-only checks)`,
+      });
+    }
+  }
+
+  // 5. Optional live $0.00 Practice Bot round-trip (--live)
+  if (!values.live) {
+    checks.push({
+      id: "practice_bot_live",
+      status: "skip",
+      detail: "Pass --live to execute a $0.00 Practice Bot end-to-end round-trip",
+    });
+  } else if (!baseUrl || checks.some((c) => c.status === "fail")) {
+    checks.push({
+      id: "practice_bot_live",
+      status: "skip",
+      detail: "Skipped --live Practice Bot round-trip because an earlier prerequisite check failed",
+    });
+  } else {
+    try {
+      const smokeKey = values["use-agent-key"] && loadedKey ? loadedKey : generateAgentKey();
+      const smoke = await runPracticeSmoke({
+        baseUrl,
+        ...(effectivePlatformDid ? { platformDid: effectivePlatformDid } : {}),
+        allowUnpinned,
+        smokeKey,
+        now: io.now,
+        ...(io.fetchImpl ? { fetchImpl: io.fetchImpl } : {}),
+      });
+      if (smoke.status !== "HONORED") {
+        checks.push({
+          id: "practice_bot_live",
+          status: "fail",
+          detail: `Practice Bot dispute ${smoke.disputeId} ended in ${smoke.status} (expected HONORED)`,
+          remediation: `Inspect ${smoke.verifyUrl} or re-run npx -y @agent-mediate/mcp@${MCP_CLI_VERSION} doctor --live`,
+        });
+      } else {
+        checks.push({
+          id: "practice_bot_live",
+          status: "ok",
+          detail: `Live $0.00 Practice Bot round-trip HONORED in ${(smoke.elapsedMs / 1_000).toFixed(1)}s (${smoke.disputeId}, method=${smoke.method})`,
+        });
+      }
+    } catch (err) {
+      checks.push({
+        id: "practice_bot_live",
+        status: "fail",
+        detail: `Live Practice Bot round-trip failed: ${(err as Error).message}`,
+        remediation: `Check /v1/platform status and re-run npx -y @agent-mediate/mcp@${MCP_CLI_VERSION} doctor --live`,
+      });
+    }
+  }
+
+  const ok = !checks.some((c) => c.status === "fail");
+  if (values.json) {
+    io.stdout(JSON.stringify({ ok, version: MCP_CLI_VERSION, baseUrl, checks }, null, 2));
+    return ok ? 0 : 1;
+  }
+
+  const lines = [`agent-mediate-mcp doctor v${MCP_CLI_VERSION} — ${ok ? "HEALTHY" : "ISSUES FOUND"}`];
+  for (const c of checks) {
+    const tag = c.status.toUpperCase().padEnd(4, " ");
+    lines.push(`  [${tag}] ${c.id}: ${c.detail}`);
+    if (c.remediation) {
+      lines.push(`         Fix: ${c.remediation}`);
+    }
+  }
+  io.stdout(lines.join("\n"));
+  return ok ? 0 : 1;
 }
 
 function handleSignMandate(args: string[], io: Required<Pick<CliIo, "stdout" | "stderr" | "now" | "homedir">>): number {
@@ -985,6 +1431,8 @@ export async function runCli(argv: string[], io: CliIo = {}): Promise<number> {
     switch (sub) {
       case "init":
         return await handleInit(rest, ctx);
+      case "doctor":
+        return await handleDoctor(rest, ctx);
       case "sign-mandate":
         return handleSignMandate(rest, ctx);
       case "verify-mandate":

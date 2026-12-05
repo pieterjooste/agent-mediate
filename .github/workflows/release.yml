@@ -21,6 +21,7 @@ concurrency:
 jobs:
   verify:
     name: Verify Version Lock, Build, TypeScript & Python SDK Suites
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -52,6 +53,7 @@ jobs:
             assert.match(rawTag, /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/, `Expected vX.Y.Z tag, got ${rawTag}`);
             const expected = rawTag.slice(1);
             for (const p of [
+              "package.json",
               "packages/core/package.json",
               "packages/protocol/package.json",
               "packages/sdk/package.json",
@@ -86,22 +88,55 @@ jobs:
       - name: Install dependencies (lifecycle scripts disabled)
         run: npm ci --ignore-scripts
 
-      - name: Audit production npm dependencies (IT5-P2-2)
-        run: npm audit --omit=dev --audit-level=high
-
-      - name: Verify publishable workspace tarballs and exports
-        run: npm pack --dry-run -w @agent-mediate/core -w @agent-mediate/protocol -w @agent-mediate/sdk -w @agent-mediate/mcp
+      - name: Verify production dependency tree & security audit (IT5-P2-2, REL-09)
+        run: |
+          npm ls --omit=dev >/dev/null
+          npm audit --omit=dev --audit-level=high
 
       - name: Run typecheck, Python unit tests, and Node SDK/Core/Protocol test suite
         run: npm run check
 
+      - name: Install pinned Python build toolchain (REL-08)
+        run: python3 -m pip install --no-cache-dir "build==1.2.2.post1" "setuptools==80.9.0"
+
+      - name: Pack verified npm tarballs, Python distributions, CycloneDX SBOM, and SHA-256 manifest (REL-07, REL-08)
+        env:
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          VER="${RAW_TAG#v}"
+          rm -rf release-dist
+          mkdir -p release-dist/npm release-dist/pypi
+          npm pack --ignore-scripts -w @agent-mediate/core -w @agent-mediate/protocol -w @agent-mediate/sdk -w @agent-mediate/mcp --pack-destination release-dist/npm
+          for SHORT in core protocol sdk mcp; do
+            test -f "release-dist/npm/agent-mediate-${SHORT}-${VER}.tgz"
+          done
+          python3 -m build --no-isolation --outdir release-dist/pypi packages/python
+          test -f "release-dist/pypi/agent_mediate-${VER}.tar.gz"
+          test -f "release-dist/pypi/agent_mediate-${VER}-py3-none-any.whl"
+          npm sbom -w @agent-mediate/core -w @agent-mediate/protocol -w @agent-mediate/sdk -w @agent-mediate/mcp --omit=dev --sbom-format=cyclonedx > "release-dist/agent-mediate-${VER}.sbom.cdx.json"
+          (
+            cd release-dist
+            sha256sum npm/*.tgz pypi/* "agent-mediate-${VER}.sbom.cdx.json" > SHA256SUMS.txt
+          )
+          cat release-dist/SHA256SUMS.txt
+
+      - name: Upload verified release artifacts and SBOM
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: release-dist-${{ inputs.tag || github.ref_name }}
+          path: release-dist/
+          if-no-files-found: error
+          retention-days: 90
+
   publish:
-    name: Publish to npm & PyPI via OIDC Trusted Publishing
-    if: github.repository == 'pieterjooste/agent-mediate'
+    name: Publish Verified Artifacts to npm & PyPI via OIDC Trusted Publishing
+    if: github.repository == 'pieterjooste/agent-mediate' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # T5-P2-1: protected GitHub Environment bound to npm & PyPI Trusted Publishers (requires manual reviewer approval).
+    # T5-P2-1: a protected environment (Settings → Environments → release → Required reviewers) means a pushed tag
+    # alone can never publish. Bind the npm and PyPI trusted publishers to environment "release" so OIDC tokens minted
+    # outside it are rejected, and protect v* tags with a repository ruleset.
     environment:
       name: release
       url: https://www.npmjs.com/package/@agent-mediate/mcp
@@ -109,17 +144,10 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - name: Checkout release tag
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
-          persist-credentials: false
-
       - name: Set up Node.js 24
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24"
-          cache: "npm"
 
       - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
         run: |
@@ -129,43 +157,132 @@ jobs:
             npm install -g --ignore-scripts npm@11.6.2
           fi
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Download verified release artifacts from verify job
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
-          python-version: "3.12"
+          name: release-dist-${{ inputs.tag || github.ref_name }}
+          path: release-dist/
 
-      - name: Install pinned uv for PEP 740 OIDC PyPI publishing
-        run: python3 -m pip install --no-cache-dir "uv==0.6.14"
+      - name: Verify SHA-256 digests of single-build artifacts before publishing (REL-07)
+        run: (cd release-dist && sha256sum -c SHA256SUMS.txt)
 
-      - name: Install workspace dependencies (lifecycle scripts disabled)
-        run: npm ci --ignore-scripts
-
-      - name: Build TypeScript workspaces before publishing
-        run: npm run build
-
-      - name: Publish npm workspaces in topological order with SLSA provenance
+      - name: Publish verified npm tarballs in topological order with SLSA provenance (REL-02, REL-07)
         env:
           RAW_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           VER="${RAW_TAG#v}"
-          for PKG in @agent-mediate/core @agent-mediate/protocol @agent-mediate/sdk @agent-mediate/mcp; do
-            if npm view "${PKG}@${VER}" version >/dev/null 2>&1; then
-              echo "Skipping ${PKG}@${VER} (already published on npm)"
+          for ITEM in core:@agent-mediate/core protocol:@agent-mediate/protocol sdk:@agent-mediate/sdk mcp:@agent-mediate/mcp; do
+            SHORT="${ITEM%%:*}"
+            PKG="${ITEM#*:}"
+            TGZ="./release-dist/npm/agent-mediate-${SHORT}-${VER}.tgz"
+            test -f "$TGZ"
+            PUBLISHED_VER="$(npm view "${PKG}@${VER}" version 2>/dev/null | tr -d '[:space:]' || true)"
+            if [ "$PUBLISHED_VER" = "$VER" ]; then
+              echo "Skipping ${PKG}@${VER} (verified version ${PUBLISHED_VER} already on npm)"
             else
-              echo "Publishing ${PKG}@${VER} via GitHub OIDC Trusted Publisher..."
-              npm publish -w "${PKG}" --provenance --access public
+              echo "Publishing ${PKG}@${VER} from verified tarball ${TGZ} via GitHub OIDC Trusted Publisher..."
+              npm publish "$TGZ" --provenance --access public
             fi
           done
 
-      - name: Build & publish Python SDK (agent-mediate) to PyPI via OIDC Trusted Publisher
+      - name: Publish verified Python SDK distributions to PyPI with PEP 740 attestations (REL-08)
+        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+        with:
+          packages-dir: release-dist/pypi/
+          skip-existing: true
+          attestations: true
+
+      - name: Verify live npm & PyPI artifacts, digests, and provenance attestations (REL-02)
         env:
           RAW_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { createHash } from "node:crypto";
+            import { readFileSync } from "node:fs";
+            import { setTimeout as delay } from "node:timers/promises";
+
+            const ver = (process.env.RAW_TAG ?? "").replace(/^v/, "");
+            const retry = async (label, fn) => {
+              let lastErr;
+              for (let attempt = 1; attempt <= 6; attempt++) {
+                try {
+                  return await fn();
+                } catch (err) {
+                  lastErr = err;
+                  if (attempt < 6) await delay(5000);
+                }
+              }
+              throw new Error(`${label} failed after 6 attempts: ${lastErr?.message ?? lastErr}`);
+            };
+
+            for (const [short, pkg] of [
+              ["core", "@agent-mediate/core"],
+              ["protocol", "@agent-mediate/protocol"],
+              ["sdk", "@agent-mediate/sdk"],
+              ["mcp", "@agent-mediate/mcp"],
+            ]) {
+              const tgz = readFileSync(`release-dist/npm/agent-mediate-${short}-${ver}.tgz`);
+              const expectedIntegrity = `sha512-${createHash("sha512").update(tgz).digest("base64")}`;
+              await retry(`npm ${pkg}@${ver}`, async () => {
+                const res = await fetch(`https://registry.npmjs.org/${encodeURIComponent(pkg)}/${encodeURIComponent(ver)}`);
+                assert.equal(res.status, 200, `Expected HTTP 200 for ${pkg}@${ver}, got ${res.status}`);
+                const data = await res.json();
+                assert.equal(data.version, ver, `${pkg} registry version ${data.version} !== ${ver}`);
+                assert.equal(data.dist?.integrity, expectedIntegrity, `${pkg} integrity mismatch`);
+                assert.ok(typeof data.dist?.attestations?.url === "string" && data.dist.attestations.url.length > 0, `${pkg} missing npm provenance attestations`);
+              });
+              console.log(`Verified npm ${pkg}@${ver} (integrity + provenance attestation OK)`);
+            }
+
+            const whlName = `agent_mediate-${ver}-py3-none-any.whl`;
+            const sdistName = `agent_mediate-${ver}.tar.gz`;
+            const expectedPyHashes = new Map([
+              [whlName, createHash("sha256").update(readFileSync(`release-dist/pypi/${whlName}`)).digest("hex")],
+              [sdistName, createHash("sha256").update(readFileSync(`release-dist/pypi/${sdistName}`)).digest("hex")],
+            ]);
+            await retry(`PyPI agent-mediate==${ver}`, async () => {
+              const res = await fetch(`https://pypi.org/pypi/agent-mediate/${encodeURIComponent(ver)}/json`);
+              assert.equal(res.status, 200, `Expected HTTP 200 for PyPI agent-mediate==${ver}, got ${res.status}`);
+              const data = await res.json();
+              assert.equal(data.info?.version, ver, `PyPI version ${data.info?.version} !== ${ver}`);
+              const byFile = new Map((data.urls ?? []).map((u) => [u.filename, u]));
+              for (const [fname, sha] of expectedPyHashes) {
+                const entry = byFile.get(fname);
+                assert.ok(entry, `PyPI missing distribution ${fname}`);
+                assert.equal(entry.digests?.sha256, sha, `PyPI SHA-256 mismatch for ${fname}`);
+              }
+            });
+            console.log(`Verified PyPI agent-mediate==${ver} (wheel + sdist SHA-256 digests OK)`);
+          '
+
+  github-release:
+    name: Attach CycloneDX SBOM & SHA-256 Manifest to GitHub Release
+    if: github.repository == 'pieterjooste/agent-mediate' && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: release-dist-${{ inputs.tag || github.ref_name }}
+          path: release-dist/
+
+      - name: Verify SHA-256 digests and attach SBOM & checksums to GitHub Release (REL-08)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
           VER="${RAW_TAG#v}"
-          STATUS="$(curl -sSo /dev/null -w '%{http_code}' "https://pypi.org/pypi/agent-mediate/${VER}/json")"
-          if [ "$STATUS" = "200" ]; then
-            echo "Skipping agent-mediate==${VER} (already published on PyPI)"
+          (cd release-dist && sha256sum -c SHA256SUMS.txt)
+          SBOM="release-dist/agent-mediate-${VER}.sbom.cdx.json"
+          SUMS="release-dist/SHA256SUMS.txt"
+          if gh release view "$RAW_TAG" >/dev/null 2>&1; then
+            gh release upload "$RAW_TAG" "$SBOM" "$SUMS" --clobber
           else
-            uv build packages/python
-            uv publish packages/python/dist/*
+            gh release create "$RAW_TAG" "$SBOM" "$SUMS" --verify-tag --title "Agent-Mediate ${RAW_TAG}" --generate-notes
           fi

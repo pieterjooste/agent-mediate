@@ -16,7 +16,7 @@ from decimal import Decimal
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
-RULES_VERSION = "1.4.0"
+RULES_VERSION = "1.5.0"
 MAX_CANONICAL_JSON_DEPTH = 64
 
 
@@ -50,14 +50,42 @@ _ESCAPE_MAP = {
 }
 
 
+def _combine_surrogate_pairs(s: str) -> str:
+    """Collapse adjacent UTF-16 high+low surrogate code points into a scalar value, matching JS UTF-16 strings."""
+    if not any(0xD800 <= ord(ch) <= 0xDFFF for ch in s):
+        return s
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        cp = ord(s[i])
+        if 0xD800 <= cp <= 0xDBFF and i + 1 < n:
+            lo = ord(s[i + 1])
+            if 0xDC00 <= lo <= 0xDFFF:
+                out.append(chr(0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)))
+                i += 2
+                continue
+        out.append(s[i])
+        i += 1
+    return "".join(out)
+
+
 def sha256_hex(data: str | bytes) -> str:
-    raw = data.encode("utf-8", errors="surrogatepass") if isinstance(data, str) else data
+    if isinstance(data, str):
+        norm = _combine_surrogate_pairs(data)
+        try:
+            raw = norm.encode("utf-8", errors="strict")
+        except UnicodeEncodeError as exc:
+            raise ValueError("sha256_hex requires a well-formed Unicode string") from exc
+    else:
+        raw = data
     return hashlib.sha256(raw).hexdigest()
 
 
 def _escape_jcs_string(s: str) -> str:
+    norm = _combine_surrogate_pairs(s)
     out = ['"']
-    for ch in s:
+    for ch in norm:
         cp = ord(ch)
         if cp in _ESCAPE_MAP:
             out.append(_ESCAPE_MAP[cp])
@@ -150,22 +178,33 @@ MECHANISM_SPEC: Mapping[str, Any] = _deep_freeze({
     "canonicalization": "RFC 8785 (JCS) + SHA-256",
     "grid": {
         "maxIssues": 5,
-        "stepAlignment": "exact_integer_and_ulp_scaled_fractional_grid_H10",
+        "maxGridPoints": 1_000_000,
+        "maxIntegerMagnitude": 1_000_000_000_000_000,
+        "maxFractionalMagnitude": 1_000_000,
+        "minStep": 1e-6,
+        "maxFractionalDecimals": 6,
+        "stepAlignment": "exact_bigint_integer_and_step_scaled_ulp_grid_MPC_02",
         "monotonicity": "per_issue_no_retraction",
+    },
+    "bargaining": {
+        "timeoutOnMissingFirstOffer": True,
+        "timeoutAfterMissedRounds": 2,
+        "nextRoundRequiresFullRoundTimeoutWindow": True,
     },
     "crossingSettlement": {
         "method": "OVERLAP_MIDPOINT",
-        "clamping": "mandate_box_minimal_utility_compensation_MECH_6",
+        "clamping": "midpoint_own_offer_floor_half_step_first_and_mandate_box_nash_MPC_01",
     },
     "platformProposal": {
         "fromRoundDefault": 2,
+        "defaultBasis": "declared",
         "alwaysPresented": True,
         "splitRange": [0.3, 0.7],
         "splitKeyDomain": "agent-mediate/proposal-key/v1",
         "splitHmacDomain": "agent-mediate/proposal-split/v1",
         "keyCommitDomain": "agent-mediate/proposal-key-commit/v1",
         "declaredCommitDomain": "agent-mediate/declared-input-commit/v1",
-        "objective": "asymmetric_nash_product_within_declared_limits_MECH_7",
+        "objective": "asymmetric_nash_with_projected_walkaway_and_step_neighbourhood_fallback_MPC_04",
         "noZoneBehavior": "non_settling_reflected_stand_in_within_viewer_box_H09",
     },
     "postSettlementImprovement": {
@@ -183,12 +222,18 @@ MECHANISM_SPEC: Mapping[str, Any] = _deep_freeze({
     "finalOfferDetermination": {
         "contractualNotArbitration": True,
         "consentSource": "principal_signed_mandate_determinationConsent_MECH_1",
-        "reference": "round1_declared_symmetric_nash_or_walkaway_midpoint_MECH_8",
+        "requiresMandateHorizonPastDeadline": True,
+        "emptyJointBoundsSkipsToUnresolved": "DETERMINATION_FAILED_N6",
+        "reference": "frozen_at_open_symmetric_nash_on_joint_determination_bounds_box_floor_MPC_03",
+        "finalOfferMonotonicity": "no_retraction_from_last_bargaining_offer",
+        "eligibleRunnerUpWinsWhenCloserExceedsMandate": True,
         "distance": "mean_declared_weight_normalised_L1_MECH_8",
         "tieBreakDomain": "arbitration-tiebreak",
+        "tieBreakDerivation": "sha256_first_hex_nibble_even_claimant_odd_respondent",
     },
     "issueNegotiation": {
         "adoptSuggestedOnReject": True,
+        "maxAdoptedSuggestionsPerReject": 2,
         "rejectRequiresIssuesHash": True,
         "maxProposals": 3,
     },
@@ -200,16 +245,22 @@ MECHANISM_SPEC: Mapping[str, Any] = _deep_freeze({
         "preservesFrozenRound1Private": True,
     },
     "outageGrace": {
+        "maxOutageExtensionMs": 48 * _HOUR,
         "mandateExpiryGuard": "recheck_both_mandates_at_confirm_and_before_timeout_M10",
     },
     "execution": {
         "zeroObligationImmediateHonored": True,
-        "uncontestedProofAtDeadline": "HONORED_MECH_2",
+        "minContestWindowMs": _DAY,
+        "minCureWindowMs": _DAY,
+        "maxProofsPerObligor": 3,
+        "replacementProofRequiresActiveContest": True,
+        "uncontestedProofAtDeadline": "HONORED_including_uncontested_replacement_proof_MECH_2_N2",
         "contestedOrMissingProofAtDeadline": "BREACH_REPORTED",
     },
     "defaults": {
         "maxRounds": 6,
         "maxIssueProposals": 3,
+        "proposalBasis": "declared",
         "feeMode": "FILER_PAYS",
         "windowsMs": {
             "joinTimeoutMs": 24 * 60 * _MINUTE,
@@ -219,6 +270,13 @@ MECHANISM_SPEC: Mapping[str, Any] = _deep_freeze({
             "determinationTimeoutMs": 10 * _MINUTE,
             "executionTimeoutMs": 7 * 24 * 60 * _MINUTE,
         },
+    },
+    "configLimits": {
+        "maxRounds": {"min": 3, "max": 8},
+        "stallThreshold": {"min": 0, "max": 0.05},
+        "stallWindow": {"min": 2, "max": 5},
+        "proposalFromRound": {"min": 2, "max": 99},
+        "maxIssueProposals": {"min": 1, "max": 5},
     },
     "windowLimitsMs": {
         "roundTimeoutMs": {"min": 2 * _MINUTE, "max": _HOUR},
@@ -234,4 +292,5 @@ RULES_HASH: str = sha256_hex(canonical_json(MECHANISM_SPEC))
 
 HISTORICAL_RULES_HASHES: Mapping[str, str] = MappingProxyType({
     "1.3.0": "8d7e67e1145097e3ce20d8828e451db20453d864782c91ccb08be2e9e613cdc4",
+    "1.4.0": "10b48aa0d8a4a71808f5550f951ad128aa0af44b775b2c88c73ddb1dd1cee173",
 })

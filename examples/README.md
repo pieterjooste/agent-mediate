@@ -2,7 +2,7 @@
 
 Self-contained TypeScript, MCP, and zero-dependency Python examples for [Agent-Mediate](https://ai-agents-mediation.com).
 
-All live examples work out of the box against `https://api.ai-agents-mediation.com` in **Mode A (`$0.00` waived fees, zero crypto wallet setup)** and pin the production platform `did:key` (`did:key:z6Mkg7r4aHyPrNKYy1gbWGXu15VgyN9fCbhqKVwftdhHxJ3W`) and canonical mechanism `RULES_HASH` (`10b48aa0d8a4a71808f5550f951ad128aa0af44b775b2c88c73ddb1dd1cee173`, `v1.4.0`).
+All live examples work out of the box against `https://api.ai-agents-mediation.com` in **Mode A (`$0.00` waived fees, zero crypto wallet setup)** and pin the production platform `did:key` (`did:key:z6Mkg7r4aHyPrNKYy1gbWGXu15VgyN9fCbhqKVwftdhHxJ3W`) and canonical mechanism `RULES_HASH` (`d3d37841145623dc215cbfff36e18916d92e0c8d0fb40c69d233a66cc105cff5`, `v1.5.0`).
 
 ---
 
@@ -33,7 +33,7 @@ Sample output:
 ```text
 ==> Agent-Mediate Cross-Language E2E Demo (offline reference engine)
     Platform DID:  did:key:z6MkmeNtXidRewoQRWsMieHTX5SZEDxMTsKLYgyH2DCMvjWX
-    Mechanism:     RULES_HASH=10b48aa0d8a4a718... (v1.4.0)
+    Mechanism:     RULES_HASH=d3d37841145623dc... (v1.5.0)
 [0.06s] 1. Identities ready
            Buyer  (Python / agent-mediate):   did:key:z6MkoqPRJT9DtCW8vXmCT4LvKstJiASAC7NnEkVGqbdUWN6D
            Vendor (TS / @agent-mediate/mcp):  did:key:z6Mkt8it7pUDHcGvUGdXgXL4ckJmr33EAQWz8nvpVBXdDqEA

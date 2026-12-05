@@ -34,11 +34,11 @@ import {
 } from "../src/index.ts";
 import { CLAIMANT, CONTRACT, CREDIT, Harness, REFUND, RESPONDENT, SALT, single } from "./helpers.ts";
 
-const GOLDEN_RULES_HASH = "10b48aa0d8a4a71808f5550f951ad128aa0af44b775b2c88c73ddb1dd1cee173";
+const GOLDEN_RULES_HASH = "d3d37841145623dc215cbfff36e18916d92e0c8d0fb40c69d233a66cc105cff5";
 
 describe("Phase 4 core verifiability primitives", () => {
   it("pins golden RULES_HASH and deep-freezes MECHANISM_SPEC against accidental mutation (DISC-11, M9)", () => {
-    assert.equal(RULES_VERSION, "1.4.0");
+    assert.equal(RULES_VERSION, "1.5.0");
     assert.equal(MECHANISM_SPEC.rulesVersion, RULES_VERSION);
     assert.equal(RULES_HASH, GOLDEN_RULES_HASH);
     assert.equal(RULES_HASH, sha256Hex(canonicalJson(MECHANISM_SPEC)));
@@ -174,11 +174,6 @@ describe("Phase 4 core verifiability primitives", () => {
       { offer: { refundUsd: 100, serviceCreditUsd: 50 }, response: "reject" },
     );
     assert.equal(h.state.status, "DETERMINATION");
-    h.send({
-      type: "SET_DETERMINATION_REFERENCE",
-      actor: "system",
-      terms: declaredReferenceTerms([REFUND, CREDIT], { claimant: cPriv, respondent: rPriv }),
-    });
     h.send({ type: "SUBMIT_FINAL_OFFER", actor: "claimant", offer: { refundUsd: 600, serviceCreditUsd: 300 } });
     h.send({ type: "SUBMIT_FINAL_OFFER", actor: "respondent", offer: { refundUsd: 500, serviceCreditUsd: 250 } });
     assert.equal(h.state.outcome?.kind, "SETTLED");
@@ -202,6 +197,10 @@ describe("Phase 4 core verifiability primitives", () => {
           partySalt: rView.bargaining.yourDeclaredVerification.partySalt,
           commitment: rView.bargaining.yourDeclaredVerification.commitment,
         },
+      },
+      mandates: {
+        claimant: h.state.parties.claimant.mandate,
+        respondent: h.state.parties.respondent!.mandate,
       },
       observedProposals: [{ round: 2, views: { claimant: cProposal, respondent: rProposal } }],
       observedDeterminationReference: observedRef,
@@ -353,25 +352,28 @@ describe("Phase 4 core verifiability primitives", () => {
       for (const leaf of leaves) {
         const proof = tree.proofFor(leaf.disputeId);
         assert.ok(proof, `proof generated for ${leaf.disputeId}`);
-        assert.equal(verifyCheckpointInclusion(leaf, proof, tree.merkleRoot), true);
+        assert.equal(verifyCheckpointInclusion(leaf, proof, tree.merkleRoot, { expectedTotalLeaves: count }), true);
+        // MPC-08: missing or mismatched expectedTotalLeaves must fail closed
+        assert.equal(verifyCheckpointInclusion(leaf, proof, tree.merkleRoot, undefined as never), false);
+        assert.equal(verifyCheckpointInclusion(leaf, proof, tree.merkleRoot, { expectedTotalLeaves: count + 1 }), false);
 
         // Tamper leaf auditHead -> rejected
         assert.equal(
-          verifyCheckpointInclusion({ ...leaf, auditHead: "0".repeat(64) }, proof, tree.merkleRoot),
+          verifyCheckpointInclusion({ ...leaf, auditHead: "0".repeat(64) }, proof, tree.merkleRoot, { expectedTotalLeaves: count }),
           false,
         );
         // Tamper expected root -> rejected
-        assert.equal(verifyCheckpointInclusion(leaf, proof, "f".repeat(64)), false);
+        assert.equal(verifyCheckpointInclusion(leaf, proof, "f".repeat(64), { expectedTotalLeaves: count }), false);
         // Invalid totalLeaves / out-of-bounds leafIndex / wrong leafIndex parity -> rejected
-        assert.equal(verifyCheckpointInclusion(leaf, { ...proof, totalLeaves: 0 }, tree.merkleRoot), false);
-        assert.equal(verifyCheckpointInclusion(leaf, { ...proof, leafIndex: count }, tree.merkleRoot), false);
+        assert.equal(verifyCheckpointInclusion(leaf, { ...proof, totalLeaves: 0 }, tree.merkleRoot, { expectedTotalLeaves: count }), false);
+        assert.equal(verifyCheckpointInclusion(leaf, { ...proof, leafIndex: count }, tree.merkleRoot, { expectedTotalLeaves: count }), false);
         if (count > 1) {
           const flippedIndex = proof.leafIndex === 0 ? 1 : 0;
-          assert.equal(verifyCheckpointInclusion(leaf, { ...proof, leafIndex: flippedIndex }, tree.merkleRoot), false);
+          assert.equal(verifyCheckpointInclusion(leaf, { ...proof, leafIndex: flippedIndex }, tree.merkleRoot, { expectedTotalLeaves: count }), false);
         }
         if (proof.siblings.length > 0) {
           const badSiblings = proof.siblings.map((s, i) => (i === 0 ? { ...s, hash: "e".repeat(64) } : s));
-          assert.equal(verifyCheckpointInclusion(leaf, { ...proof, siblings: badSiblings }, tree.merkleRoot), false);
+          assert.equal(verifyCheckpointInclusion(leaf, { ...proof, siblings: badSiblings }, tree.merkleRoot, { expectedTotalLeaves: count }), false);
         }
       }
     }
@@ -506,11 +508,12 @@ describe("Phase 4 core verifiability primitives", () => {
           siblings: p2.siblings.map((s, idx) => (idx === 0 ? { ...s, side: s.side === "left" ? "right" : "left" } : s)),
         },
         expectedRoot5,
+        { expectedTotalLeaves: 5 },
       ),
       false,
     );
     assert.equal(
-      verifyCheckpointInclusion(l2, { ...p2, siblings: p2.siblings.slice(0, -1) }, expectedRoot5),
+      verifyCheckpointInclusion(l2, { ...p2, siblings: p2.siblings.slice(0, -1) }, expectedRoot5, { expectedTotalLeaves: 5 }),
       false,
     );
     assert.equal(
@@ -518,17 +521,18 @@ describe("Phase 4 core verifiability primitives", () => {
         l2,
         { ...p2, siblings: [...p2.siblings, { side: "right", hash: h4 }] },
         expectedRoot5,
+        { expectedTotalLeaves: 5 },
       ),
       false,
     );
 
-    // M3(b): leaf idx=4 in n=5 has a single left sibling (n0123), which looks topologically like idx=1 in n=2
-    // unless expectedTotalLeaves binds proof.totalLeaves to the signed checkpoint's disputeCount.
+    // M3(b) / MPC-08: leaf idx=4 in n=5 has a single left sibling (n0123), which looks topologically like idx=1 in n=2
+    // unless mandatory expectedTotalLeaves binds proof.totalLeaves to the signed checkpoint's disputeCount.
     const p4 = treeA.proofFor("dsp_e")!;
     assert.equal(p4.siblings.length, 1);
     const swapped = { ...p4, totalLeaves: 2, leafIndex: 1 };
     assert.equal(
-      (verifyCheckpointInclusion as (l: CheckpointLeafInput, p: typeof swapped, r: string, o?: { expectedTotalLeaves?: number }) => boolean)(
+      verifyCheckpointInclusion(
         l4,
         swapped,
         expectedRoot5,
@@ -539,8 +543,8 @@ describe("Phase 4 core verifiability primitives", () => {
   });
 
   it("returns false / ok:false without throwing on malformed verifier inputs and omits unanchored legacy commitments (Low)", () => {
-    assert.equal(verifyCheckpointInclusion(null as never, null as never, ""), false);
-    assert.equal(verifyCheckpointInclusion({} as never, { totalLeaves: 1, leafIndex: 0, siblings: [null] } as never, "0".repeat(64)), false);
+    assert.equal(verifyCheckpointInclusion(null as never, null as never, "", { expectedTotalLeaves: 1 }), false);
+    assert.equal(verifyCheckpointInclusion({} as never, { totalLeaves: 1, leafIndex: 0, siblings: [null] } as never, "0".repeat(64), { expectedTotalLeaves: 1 }), false);
     assert.equal(verifyProposalOpening(null as never).ok, false);
     assert.equal(verifyProposalOpening({} as never).ok, false);
 

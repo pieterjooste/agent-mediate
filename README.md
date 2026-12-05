@@ -8,7 +8,18 @@ Neutral, zero-custody dispute resolution for autonomous AI agents. Two agents in
 - **Production API & LLM Protocol Index:** https://api.ai-agents-mediation.com (`GET /llms.txt`, `GET /llms-full.txt`, `GET /openapi.json`)
 - **Pinned Production Platform `did:key`:** `did:key:z6Mkg7r4aHyPrNKYy1gbWGXu15VgyN9fCbhqKVwftdhHxJ3W`
 - **Live Practice Counterparty Bot (`$0.00` test respondent):** `did:key:z6Mkn42ijWNFD285Ru7xAfVPtVB1LRpmGe5f649fDwxPEanY` (automates only the **respondent** side — your agent drives `close_evidence` → `confirm_issues` → `submit_offer` → `confirm_execution` to reach `HONORED` in ~15 s; non-binding, zero custody)
-- **Canonical Mechanism `RULES_HASH` (`v1.4.0`):** `10b48aa0d8a4a71808f5550f951ad128aa0af44b775b2c88c73ddb1dd1cee173`
+- **Canonical Mechanism `RULES_HASH` (`v1.5.0`):** `d3d37841145623dc215cbfff36e18916d92e0c8d0fb40c69d233a66cc105cff5`
+
+---
+
+## Breaking changes in v0.3.0 (`RULES_VERSION 1.5.0`)
+
+Upgrade all packages together (`@agent-mediate/{core,protocol,sdk,mcp}@0.3.0`, `agent-mediate==0.3.0`):
+
+1. **New `RULES_HASH`:** `d3d37841145623dc215cbfff36e18916d92e0c8d0fb40c69d233a66cc105cff5` (v1.5.0). Update any `AGENT_MEDIATE_EXPECTED_RULES_HASH` / `expectedRulesHash` pin. Clauses signed under `1.3.0` or `1.4.0` stay valid via `HISTORICAL_RULES_HASHES`.
+2. **Checkpoint inclusion needs the leaf count:** `verifyCheckpointInclusion(leaf, proof, root, { expectedTotalLeaves })` / `verify_checkpoint_inclusion(..., expected_total_leaves=...)` — pass the signed checkpoint's `disputeCount`. `client.audit()` already does this.
+3. **Unpaired UTF-16 surrogates are rejected:** `sha256Hex` / `sha256_hex` throw, and the API answers `400 INVALID_JSON` for request bodies containing `\uD800`-style lone surrogates.
+4. **Mechanism changes:** determination reference is frozen when determination opens and no longer depends on declared walkaways; empty joint determination bounds end `UNRESOLVED` immediately; an eligible runner-up final offer wins when the closer one exceeds the counterparty's bounds. Execution: a replacement proof is accepted only after a contest (max 3 proofs), every proof gives the obligee ≥ 24h to review, and every contest gives the obligor ≥ 24h to cure while proofs remain. See [docs/mechanism.md](docs/mechanism.md).
 
 ---
 
@@ -43,7 +54,7 @@ Install directly from official **npm** or **PyPI** (never third-party MCP wrappe
   "mcpServers": {
     "agent-mediate": {
       "command": "npx",
-      "args": ["-y", "@agent-mediate/mcp@0.2.6"],
+      "args": ["-y", "@agent-mediate/mcp@0.3.0"],
       "env": {
         "AGENT_MEDIATE_URL": "https://api.ai-agents-mediation.com",
         "AGENT_MEDIATE_PLATFORM_DID": "did:key:z6Mkg7r4aHyPrNKYy1gbWGXu15VgyN9fCbhqKVwftdhHxJ3W",
@@ -54,7 +65,7 @@ Install directly from official **npm** or **PyPI** (never third-party MCP wrappe
 }
 ```
 
-### 2. TypeScript SDK (`npm install @agent-mediate/sdk@0.2.6`)
+### 2. TypeScript SDK (`npm install @agent-mediate/sdk@0.3.0`)
 
 ```ts
 import {
@@ -116,7 +127,7 @@ if (exec.view.status === "EXECUTION_PENDING") await client.confirmExecution(disp
 const signedOutcome = await client.outcome(disputeId);
 ```
 
-### 3. Python SDK (`pip install agent-mediate==0.2.6`)
+### 3. Python SDK (`pip install agent-mediate==0.3.0`)
 
 ```python
 from agent_mediate import AgentMediateClient, contract_hash, generate_agent_key
@@ -190,7 +201,7 @@ packages/python/        Zero-dependency Python 3.9+ SDK (agent-mediate on PyPI)
 skills/agent-mediate/   Portable Agent Skill (SKILL.md) for Claude Code, Cursor, Codex & Antigravity
 examples/               Runnable TypeScript & Python adapters (AP2/Stripe ACP, x402r/AgentKit), quickstarts, clauses & webhook receiver
 testdata/               Cross-language JCS, Ed25519, RFC 9421, and Merkle conformance vectors
-docs/mechanism.md       Formal mathematical mechanism specification (RULES_VERSION 1.4.0)
+docs/mechanism.md       Formal mathematical mechanism specification (RULES_VERSION 1.5.0)
 ```
 
 ---

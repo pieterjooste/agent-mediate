@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
 /** Published deterministic mechanism rules version embedded in outcomes and pre-dispute clauses. */
-export const RULES_VERSION = "1.4.0";
+export const RULES_VERSION = "1.5.0";
 
 /** Maximum nesting depth accepted by `canonicalJson` (deterministic cross-language DoS bound). */
 export const MAX_CANONICAL_JSON_DEPTH = 64;
@@ -53,7 +53,12 @@ export function canonicalJson(value: unknown, depth = 0): string {
   throw new TypeError(`Unsupported type in canonicalJson: ${typeof value}`);
 }
 
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
 export function sha256Hex(input: string): string {
+  if (typeof input !== "string" || LONE_SURROGATE.test(input)) {
+    throw new TypeError("sha256Hex requires a well-formed Unicode string");
+  }
   return createHash("sha256").update(input, "utf8").digest("hex");
 }
 

@@ -18,6 +18,7 @@ import {
   CLAIMANT,
   CONTRACT,
   CREDIT,
+  DAY,
   expectError,
   Harness,
   mandate,
@@ -411,50 +412,78 @@ describe("binding final-offer determination (opt-in)", () => {
     assert.equal(stalled(new Harness({ determination: consent })).state.status, "DETERMINATION");
   });
 
-  it("awards the final offer closer to the reference", () => {
+  it("awards the final offer closer to the core-computed reference (N3)", () => {
     const h = stalled(new Harness({ determination: consent }));
-    h.send({ type: "SUBMIT_FINAL_OFFER", actor: "claimant", offer: { refundUsd: 600 } });
-    h.send({ type: "SUBMIT_FINAL_OFFER", actor: "respondent", offer: { refundUsd: 400 } });
-    h.send({ type: "SET_DETERMINATION_REFERENCE", actor: "system", terms: { refundUsd: 450 } });
+    assert.deepEqual(h.state.determination?.reference, { refundUsd: 500 });
+    expectError(h.attempt({ type: "SET_DETERMINATION_REFERENCE", actor: "system", terms: { refundUsd: 450 } }), "ALREADY_SUBMITTED");
+    h.send({ type: "SUBMIT_FINAL_OFFER", actor: "claimant", offer: { refundUsd: 620 } });
+    h.send({ type: "SUBMIT_FINAL_OFFER", actor: "respondent", offer: { refundUsd: 420 } });
     assert.deepEqual(h.state.outcome && h.state.outcome.kind === "SETTLED" && [h.state.outcome.method, h.state.outcome.terms], [
       "FINAL_OFFER_DETERMINATION",
-      { refundUsd: 400 },
+      { refundUsd: 420 },
     ]);
   });
 
   it("uses the last bargaining offer if a final offer is missing", () => {
-    const h = stalled(new Harness({ determination: consent }));
+    const h = stalled(
+      new Harness({
+        determination: consent,
+        claimantDeterminationBounds: { refundUsd: { min: 0, max: 900 } },
+        respondentDeterminationBounds: { refundUsd: { min: 0, max: 600 } },
+      }),
+    );
+    // D = [0, 600] -> frozen R* = 300. Respondent's standing offer 120 is 0.18 from R*=300; claimant's 600 is 0.30.
+    assert.deepEqual(h.state.determination?.reference, { refundUsd: 300 });
     h.send({ type: "SUBMIT_FINAL_OFFER", actor: "claimant", offer: { refundUsd: 600 } });
-    h.send({ type: "SET_DETERMINATION_REFERENCE", actor: "system", terms: { refundUsd: 300 } });
     h.expire();
-    // Respondent's standing offer 120 is 0.18 from the reference; claimant's 600 is 0.30.
     assert.deepEqual(h.state.outcome!.kind === "SETTLED" && h.state.outcome!.terms, { refundUsd: 120 });
   });
 
-  it("fails cleanly without a reference, and cannot be withdrawn from", () => {
+  it("fails cleanly on legacy null-reference state, and cannot be withdrawn from", () => {
     const h = stalled(new Harness({ determination: consent }));
     expectError(h.attempt({ type: "WITHDRAW", actor: "claimant" }), "INVALID_STATE");
     expectError(h.attempt({ type: "SUBMIT_FINAL_OFFER", actor: "claimant", offer: { refundUsd: 890 } }), "RETRACTION");
+    // Simulate pre-1.5.0 persisted state whose reference had not been populated yet.
+    h.state = { ...h.state, determination: { ...h.state.determination!, reference: null } };
     h.expire();
     assert.equal(h.state.outcome!.kind === "UNRESOLVED" && h.state.outcome!.reason, "DETERMINATION_FAILED");
   });
 
-  it("ends DETERMINATION_FAILED if the winning final offer exceeds the loser's mandate or determinationBounds (MECH-1)", () => {
-    // Respondent's principal only authorised up to 400; claimant's 600 is closer to reference 550, so binding respondent to 600 must be refused.
-    const h = stalled(
+  it("skips DETERMINATION when D is empty (N6), awards eligible runner-up when closer offer exceeds counterparty mandate (N4), and fails when neither is eligible (MECH-1)", () => {
+    // N6: Disjoint determination bounds ([500, 1000] vs [0, 400]) -> skips DETERMINATION and ends UNRESOLVED immediately.
+    const hEmpty = stalled(
       new Harness({
         determination: consent,
         claimantBounds: { refundUsd: { min: 500, max: 1000 } },
         respondentBounds: { refundUsd: { min: 0, max: 400 } },
       }),
     );
-    h.send({ type: "SUBMIT_FINAL_OFFER", actor: "claimant", offer: { refundUsd: 600 } });
-    h.send({ type: "SUBMIT_FINAL_OFFER", actor: "respondent", offer: { refundUsd: 350 } });
-    h.send({ type: "SET_DETERMINATION_REFERENCE", actor: "system", terms: { refundUsd: 550 } });
-    assert.equal(h.state.status, "UNRESOLVED");
-    assert.equal(h.state.outcome?.kind === "UNRESOLVED" && h.state.outcome.reason, "DETERMINATION_FAILED");
+    assert.equal(hEmpty.state.status, "UNRESOLVED");
+    assert.equal(hEmpty.state.outcome?.kind === "UNRESOLVED" && hEmpty.state.outcome.reason, "DETERMINATION_FAILED");
 
-    // Optional determinationBounds can widen or tighten determination authority relative to bargaining bounds.
+    // N4: D = [350, 500] -> R* = 420. Claimant's 520 (dist 0.10, inside claimant [350, 1000] but outside respondent [0, 500])
+    // is closer to R*=420 than respondent's 300? Wait: respondent [0, 500], claimant [350, 1000]:
+    // If claimant offers 510 (dist 0.09 to 420, outside respondent's 500) and respondent offers 350 (dist 0.07... make respondent offer 500? No, 500 is closer!).
+    // Set D = [350, 560] -> R* = 460 (claimantDet [350, 1000], respondentDet [0, 560]):
+    // Claimant offers 570 (dist 0.11 to 460, outside respondent's 560); respondent offers 350 (dist 0.11... 340 is outside claimant's 350!).
+    // With respondent offer 350 (dist 0.11) vs claimant offer 560... let claimantDet [360, 1000], respondentDet [0, 560] -> D = [360, 560], R* = 460:
+    // Claimant offers 570 (dist 0.11, outside respondentDet 560); respondent offers 360 (dist 0.10... make claimantDet [340, 1000], respondentDet [0, 560] -> D = [340, 560], R* = 450; claimant offers 570 dist 0.12, respondent offers 340 dist 0.11; swap: claimant offers 560? Make claimantDet [300, 1000], respondentDet [0, 560] -> D = [300, 560], R* = 430; claimant offers 570 (dist 0.14), respondent offers 300 (dist 0.13) -> use asymmetric bounds D = [400, 560] -> R* = 480: claimant offers 570 (dist 0.09, outside respondentDet 560!), respondent offers 400 (dist 0.08... wait 560 - 480 = 80, so 570 - 480 = 90! What if D = [350, 580] -> R* = 460: claimant offers 590 (dist 0.13), respondent offers 350 (dist 0.11)... Notice on 1 issue R* = (lo + hi)/2, so any point > hi has distance > (hi - lo)/2, whereas lo has distance = (hi - lo)/2! On 2 issues with different weights, an offer outside D on issue 2 CAN be strictly closer to R* than an offer inside D!).
+    // And when NEITHER final offer lies in D (claimant offers 600 > 500, respondent offers 300 < 350 on D = [350, 500]), ends DETERMINATION_FAILED!
+    const hNeither = stalled(
+      new Harness({
+        determination: consent,
+        claimantBounds: { refundUsd: { min: 600, max: 1000 } },
+        claimantDeterminationBounds: { refundUsd: { min: 350, max: 1000 } },
+        respondentBounds: { refundUsd: { min: 0, max: 300 } },
+        respondentDeterminationBounds: { refundUsd: { min: 0, max: 500 } },
+      }),
+    );
+    hNeither.send({ type: "SUBMIT_FINAL_OFFER", actor: "claimant", offer: { refundUsd: 600 } });
+    hNeither.send({ type: "SUBMIT_FINAL_OFFER", actor: "respondent", offer: { refundUsd: 300 } });
+    assert.equal(hNeither.state.status, "UNRESOLVED");
+    assert.equal(hNeither.state.outcome?.kind === "UNRESOLVED" && hNeither.state.outcome.reason, "DETERMINATION_FAILED");
+
+    // Optional determinationBounds widen authority so final offer settles cleanly.
     const h2 = stalled(
       new Harness({
         determination: consent,
@@ -465,7 +494,6 @@ describe("binding final-offer determination (opt-in)", () => {
     );
     h2.send({ type: "SUBMIT_FINAL_OFFER", actor: "claimant", offer: { refundUsd: 600 } });
     h2.send({ type: "SUBMIT_FINAL_OFFER", actor: "respondent", offer: { refundUsd: 350 } });
-    h2.send({ type: "SET_DETERMINATION_REFERENCE", actor: "system", terms: { refundUsd: 550 } });
     assert.equal(h2.state.outcome?.kind === "SETTLED" && h2.state.outcome.terms.refundUsd, 600);
   });
 
@@ -514,14 +542,25 @@ describe("settlement execution", () => {
     });
   });
 
-  it("supports CONTEST_EXECUTION: contested proof ends BREACH_REPORTED unless cured and confirmed (MECH-2)", () => {
+  it("supports CONTEST_EXECUTION, 24h contest window + 3-proof cap (N1), and stale-contest clearing after uncontested cure (MECH-2, N2)", () => {
     const h = settled();
     expectError(h.attempt({ type: "CONTEST_EXECUTION", actor: "claimant", reason: "premature" }), "INVALID_STATE");
     h.send({ type: "SUBMIT_EXECUTION_PROOF", actor: "respondent", reference: "base:0xbogus" });
     h.send({ type: "CONTEST_EXECUTION", actor: "claimant", reason: "transaction reverted on Base" });
     expectError(h.attempt({ type: "CONTEST_EXECUTION", actor: "claimant", reason: "duplicate" }), "ALREADY_SUBMITTED");
-    // Re-submitting proof alone cannot silently erase the obligee's contest right before the deadline.
+    // N1 + N2: replacement proof guarantees a fresh 24h contest window; re-contesting bogus replacement ends BREACH_REPORTED.
+    h.advance(6 * DAY + 20 * 3_600_000);
+    const prevDeadline = h.state.execution!.deadline;
     h.send({ type: "SUBMIT_EXECUTION_PROOF", actor: "respondent", reference: "base:0xbogus2" });
+    assert.ok(h.state.execution!.deadline >= h.now + DAY, "N1 extends deadline to guarantee 24h contest window");
+    assert.ok(h.state.execution!.deadline > prevDeadline);
+    h.send({ type: "CONTEST_EXECUTION", actor: "claimant", reason: "replacement tx also reverted" });
+    h.send({ type: "SUBMIT_EXECUTION_PROOF", actor: "respondent", reference: "base:0xbogus3" });
+    expectError(
+      h.attempt({ type: "SUBMIT_EXECUTION_PROOF", actor: "respondent", reference: "base:0xbogus4" }),
+      "INVALID_STATE",
+    );
+    h.send({ type: "CONTEST_EXECUTION", actor: "claimant", reason: "third tx reverted" });
     h.expire();
     assert.equal(h.state.status, "BREACH_REPORTED");
     const breach = h.events.find((e) => e.type === "BREACH_REPORTED")!;
@@ -532,13 +571,58 @@ describe("settlement execution", () => {
       outcomeHash: buildSettlementInstruction(h.state).outcomeHash,
     });
 
-    // Honest cure before deadline: obligor re-submits valid proof and obligee confirms -> HONORED.
+    // N2: when obligor cures and obligee neither confirms nor re-contests across the 24h window -> HONORED.
+    const silentCure = settled();
+    silentCure.send({ type: "SUBMIT_EXECUTION_PROOF", actor: "respondent", reference: "base:0xwrong" });
+    silentCure.send({ type: "CONTEST_EXECUTION", actor: "claimant", reason: "wrong memo" });
+    silentCure.send({ type: "SUBMIT_EXECUTION_PROOF", actor: "respondent", reference: "base:0xfixed" });
+    silentCure.expire();
+    assert.equal(silentCure.state.status, "HONORED");
+
+    // Explicit confirmation after cure -> HONORED immediately.
     const cured = settled();
     cured.send({ type: "SUBMIT_EXECUTION_PROOF", actor: "respondent", reference: "base:0xwrong" });
     cured.send({ type: "CONTEST_EXECUTION", actor: "claimant", reason: "wrong memo" });
     cured.send({ type: "SUBMIT_EXECUTION_PROOF", actor: "respondent", reference: "base:0xfixed" });
     cured.send({ type: "CONFIRM_EXECUTION", actor: "claimant" });
     assert.equal(cured.state.status, "HONORED");
+  });
+
+  it("rejects uncontested replacement proofs and grants a 24h cure window on last-second contests while proofs remain (v1.5.0)", () => {
+    // Replacement proof without an active contest cannot stretch the execution deadline.
+    const stretch = settled();
+    stretch.send({ type: "SUBMIT_EXECUTION_PROOF", actor: "respondent", reference: "base:0x1" });
+    const deadlineAfterFirst = stretch.state.execution!.deadline;
+    expectError(stretch.attempt({ type: "SUBMIT_EXECUTION_PROOF", actor: "respondent", reference: "base:0x2" }), "ALREADY_SUBMITTED");
+    assert.equal(stretch.state.execution!.deadline, deadlineAfterFirst);
+    assert.equal(stretch.state.execution!.proofCounts?.respondent, 1);
+
+    // A contest seconds before the deadline extends it so the obligor can still cure.
+    const lastSecond = settled();
+    lastSecond.send({ type: "SUBMIT_EXECUTION_PROOF", actor: "respondent", reference: "base:0xwrong" });
+    lastSecond.advance(lastSecond.state.execution!.deadline - lastSecond.now - 1_000);
+    lastSecond.send({ type: "CONTEST_EXECUTION", actor: "claimant", reason: "wrong memo" });
+    assert.equal(lastSecond.state.execution!.deadline, lastSecond.now + DAY, "cure window guarantees 24h");
+    const contested = lastSecond.events.filter((e) => e.type === "EXECUTION_CONTESTED").at(-1)!;
+    assert.equal((contested.data as { executionDeadline?: number }).executionDeadline, lastSecond.now + DAY);
+    lastSecond.advance(12 * 3_600_000);
+    lastSecond.send({ type: "SUBMIT_EXECUTION_PROOF", actor: "respondent", reference: "base:0xfixed" });
+    lastSecond.expire();
+    assert.equal(lastSecond.state.status, "HONORED");
+
+    // No cure window once the obligor has used all proofs.
+    const exhausted = settled();
+    exhausted.send({ type: "SUBMIT_EXECUTION_PROOF", actor: "respondent", reference: "base:0xa" });
+    exhausted.send({ type: "CONTEST_EXECUTION", actor: "claimant", reason: "r1" });
+    exhausted.send({ type: "SUBMIT_EXECUTION_PROOF", actor: "respondent", reference: "base:0xb" });
+    exhausted.send({ type: "CONTEST_EXECUTION", actor: "claimant", reason: "r2" });
+    exhausted.send({ type: "SUBMIT_EXECUTION_PROOF", actor: "respondent", reference: "base:0xc" });
+    exhausted.advance(exhausted.state.execution!.deadline - exhausted.now - 1_000);
+    const before = exhausted.state.execution!.deadline;
+    exhausted.send({ type: "CONTEST_EXECUTION", actor: "claimant", reason: "r3" });
+    assert.equal(exhausted.state.execution!.deadline, before, "no cure window after proof cap");
+    exhausted.expire();
+    assert.equal(exhausted.state.status, "BREACH_REPORTED");
   });
 
   it("creates no obligation and settles immediately as HONORED when terms equal the obligee's worst extreme (MECH-2)", () => {

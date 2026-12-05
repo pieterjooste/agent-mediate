@@ -154,8 +154,14 @@ class PythonCryptoAndJcsTests(unittest.TestCase):
             canonical_json(num_keys),
             '{"01":3,"10":1,"9":2,"__proto__":9,"a":4,"nested":{"10":"ten","2":"two"}}',
         )
-        # Pin golden RULES_HASH (D118, D126, D130, v1.4.0, review M9)
-        self.assertEqual(RULES_HASH, "10b48aa0d8a4a71808f5550f951ad128aa0af44b775b2c88c73ddb1dd1cee173")
+        # Pin golden RULES_HASH (D118, D126, D130, D136, v1.5.0, review M9)
+        self.assertEqual(RULES_HASH, "d3d37841145623dc215cbfff36e18916d92e0c8d0fb40c69d233a66cc105cff5")
+        # MPC-07: adjacent UTF-16 surrogate halves collapse to supplementary scalar (matching JS UTF-16 strings),
+        # while lone surrogates escape in JCS and raise in raw sha256_hex (matching TS sha256Hex).
+        self.assertEqual(canonical_json("\ud83d\ude00"), '"\U0001f600"')
+        self.assertEqual(sha256_hex("\ud83d\ude00"), sha256_hex("\U0001f600"))
+        with self.assertRaises(ValueError):
+            sha256_hex("\ud800")
 
     def test_ed25519_torsion_r_signature_split_rejected(self) -> None:
         a = generate_agent_key()
@@ -228,8 +234,8 @@ class PythonCryptoAndJcsTests(unittest.TestCase):
             "respondent": {"weights": {"a": 0.699, "b": 0.301}, "walkaway": {"a": 62, "b": 25}},
         }
         for split in (0.3, 0.5, 0.7):
-            self.assertIsNone(p._nash_proposal(issues, privates, split))
-        self.assertFalse(p._present_proposal(issues, privates, 0.5)["settles"])
+            self.assertEqual(p._nash_proposal(issues, privates, split), {"a": 62, "b": 25})
+        self.assertTrue(p._present_proposal(issues, privates, 0.5)["settles"])
 
 
 

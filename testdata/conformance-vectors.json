@@ -1,7 +1,7 @@
 {
   "rules": {
-    "rulesVersion": "1.4.0",
-    "rulesHash": "10b48aa0d8a4a71808f5550f951ad128aa0af44b775b2c88c73ddb1dd1cee173"
+    "rulesVersion": "1.5.0",
+    "rulesHash": "d3d37841145623dc215cbfff36e18916d92e0c8d0fb40c69d233a66cc105cff5"
   },
   "keys": {
     "seedAHex": "1111111111111111111111111111111111111111111111111111111111111111",
@@ -187,8 +187,8 @@
         "settles": true
       },
       "expectedDeterminationReference": {
-        "settlementUsd": 3570000,
-        "creditUsd": 1800000
+        "settlementUsd": 3335000,
+        "creditUsd": 2000000
       }
     },
     {
@@ -278,8 +278,8 @@
         "settles": true
       },
       "expectedDeterminationReference": {
-        "rate": 0.100001,
-        "rebate": 0.147115
+        "rate": 0,
+        "rebate": 0
       }
     },
     {
@@ -347,7 +347,7 @@
         "settles": false
       },
       "expectedDeterminationReference": {
-        "refundUsd": 300
+        "refundUsd": 500
       }
     },
     {
@@ -421,7 +421,152 @@
         "settles": true
       },
       "expectedDeterminationReference": {
-        "priceUsd": 100000.07
+        "priceUsd": 105000.01
+      }
+    },
+    {
+      "label": "twoTierDeterminationMandatesV150",
+      "opening": {
+        "disputeId": "dsp_conformance_v150",
+        "mode": "salted",
+        "proposalKeyOrSalt": "40a8ea0bb731d48546b6dc2d8cfd0aed22de4f99a336c35d39ec13c46189455a",
+        "proposalKeyCommitment": "ff130de336d51c88b3580792ee95f6b6f978cd6a0103e32bbf348d60fb4843a5",
+        "issues": [
+          {
+            "id": "refundUsd",
+            "label": "Refund",
+            "unit": "USD",
+            "min": 0,
+            "max": 300000000000,
+            "step": 30000000000,
+            "claimantPrefers": "higher",
+            "obligor": "respondent"
+          },
+          {
+            "id": "creditUsd",
+            "label": "Credit",
+            "unit": "USD",
+            "min": -50,
+            "max": 0,
+            "step": 10,
+            "claimantPrefers": "higher",
+            "obligor": "respondent"
+          }
+        ],
+        "expectedIssuesHash": "b41d14b123550249101a8c812eca9c3220ffe175a2ad2fa2bab0d3d665b7c9a5",
+        "declared": {
+          "claimant": {
+            "partySalt": "f9010292a6ec08f8d6be016226c497e792d89965858055f4ff85f36d80a6e652",
+            "commitment": "46aa28d85b3e67093379ed7d8850a1ff8a6c329e3c608024ba3854e9793caa7e",
+            "private": {
+              "weights": {
+                "refundUsd": 0.6,
+                "creditUsd": 0.4
+              },
+              "walkaway": {
+                "refundUsd": 30000000000,
+                "creditUsd": -20
+              }
+            }
+          },
+          "respondent": {
+            "partySalt": "6c2f6af17c3919e6970481e1038b280571be163eb23420692d92dea9eae85f5c",
+            "commitment": "014e35d01e566c9ad87c2d7cd1c1ab1635e70f88ae41ce44543d82f74eec0359",
+            "private": {
+              "weights": {
+                "refundUsd": 0.4,
+                "creditUsd": 0.6
+              },
+              "walkaway": {
+                "refundUsd": 30000000000,
+                "creditUsd": -20
+              },
+              "limits": {
+                "refundUsd": {
+                  "min": 0,
+                  "max": 59999999990
+                }
+              }
+            }
+          }
+        },
+        "mandates": {
+          "claimant": {
+            "id": "m-c-v150",
+            "principalId": "did:key:z6MktULudTtAsAhRegYPiZ6631RV3viv12qd4GQF8z1xB22S",
+            "agentId": "did:key:z6MktULudTtAsAhRegYPiZ6631RV3viv12qd4GQF8z1xB22S",
+            "bounds": {
+              "refundUsd": {
+                "min": 30000000000,
+                "max": 300000000000
+              },
+              "creditUsd": {
+                "min": -50,
+                "max": 0
+              }
+            },
+            "determinationConsent": true,
+            "determinationBounds": {
+              "refundUsd": {
+                "min": 0,
+                "max": 180000000000
+              },
+              "creditUsd": {
+                "min": -40,
+                "max": 0
+              }
+            },
+            "expiresAt": 1900000000000
+          },
+          "respondent": {
+            "id": "m-r-v150",
+            "principalId": "did:key:z6MkqGC3nWZhYieEVTVDKW5v588CiGfsDSmRVG9ZwwWTvLSK",
+            "agentId": "did:key:z6MkqGC3nWZhYieEVTVDKW5v588CiGfsDSmRVG9ZwwWTvLSK",
+            "bounds": {
+              "refundUsd": {
+                "min": 0,
+                "max": 59999999990
+              },
+              "creditUsd": {
+                "min": -50,
+                "max": 0
+              }
+            },
+            "determinationConsent": true,
+            "determinationBounds": {
+              "refundUsd": {
+                "min": 0,
+                "max": 120000000000
+              },
+              "creditUsd": {
+                "min": -50,
+                "max": -10
+              }
+            },
+            "expiresAt": 1900000000000
+          }
+        },
+        "observedDeterminationReference": {
+          "refundUsd": 120000000000,
+          "creditUsd": -40
+        }
+      },
+      "expectedProposal": {
+        "views": {
+          "claimant": {
+            "refundUsd": 30000000000,
+            "creditUsd": -20
+          },
+          "respondent": {
+            "refundUsd": 30000000000,
+            "creditUsd": -20
+          }
+        },
+        "settles": true
+      },
+      "expectedDeterminationReference": {
+        "refundUsd": 120000000000,
+        "creditUsd": -40
       }
     }
   ],
@@ -432,8 +577,8 @@
       "platform": {
         "did": "did:key:z6Mkg49NtQR2LyYRDCQFK4w1VVHqhypZSSRo7HsyuN7SV7v5",
         "baseUrl": "https://api.mediate.example",
-        "rulesVersion": "1.4.0",
-        "rulesHash": "10b48aa0d8a4a71808f5550f951ad128aa0af44b775b2c88c73ddb1dd1cee173"
+        "rulesVersion": "1.5.0",
+        "rulesHash": "d3d37841145623dc215cbfff36e18916d92e0c8d0fb40c69d233a66cc105cff5"
       },
       "parties": [
         {
@@ -470,12 +615,12 @@
         {
           "partyAgentId": "did:key:z6MktULudTtAsAhRegYPiZ6631RV3viv12qd4GQF8z1xB22S",
           "signerId": "did:key:z6MktULudTtAsAhRegYPiZ6631RV3viv12qd4GQF8z1xB22S",
-          "signature": "8YxjFWn+CUSHg0WsvJRqFkd2q0hR5N7tFP1p1DcIhgjTZwTA5OrAjtplqhLhibN/y7BT/TzImM2lZFcGCvhxAA=="
+          "signature": "h8UEV9pqyfhQPHpBxtiWDssBZdnuo/UP5HMdFRxoUg7kJb71TyQLER5b51wMOiIfzC9fxFwfgJiDY/2dSRF4DQ=="
         },
         {
           "partyAgentId": "did:key:z6MkqGC3nWZhYieEVTVDKW5v588CiGfsDSmRVG9ZwwWTvLSK",
           "signerId": "did:key:z6MkqGC3nWZhYieEVTVDKW5v588CiGfsDSmRVG9ZwwWTvLSK",
-          "signature": "+JukBvhD8dKv2ocP65i+6PkMME6Aq7b0KbqGcc8qrwJOwE8w8/v/QHmmoa8vDSNwVARfZywN8vbDma7pVX1PCQ=="
+          "signature": "dvGE+Jy4HLwjUjP0H+KNkoJRdv7cIzIBas2v8kw2bXVooZ5oB+72K76/0dRuC7J1TmLdXx4/CQBYdV2vjsAkDQ=="
         }
       ]
     },

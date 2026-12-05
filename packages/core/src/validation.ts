@@ -69,11 +69,19 @@ export const DEFAULT_CONFIG: DisputeConfig = {
 export const MAX_ISSUES = 5;
 /** Maximum in-place principal mandate widenings (`UPDATE_MANDATE`) per party after `ISSUE_CONFIRMATION` (`v1.2.0`). */
 export const MAX_MANDATE_UPDATES = 3;
-const MAX_ADOPTED_SUGGESTIONS = 2;
-const MAX_GRID_POINTS = 1_000_000;
-const MAX_ISSUE_MAGNITUDE = 1e15;
-const MAX_FRACTIONAL_ISSUE_MAGNITUDE = 1e6;
-const MIN_ISSUE_STEP = 1e-6;
+export const MAX_ADOPTED_SUGGESTIONS = 2;
+export const MAX_GRID_POINTS = 1_000_000;
+export const MAX_ISSUE_MAGNITUDE = 1e15;
+export const MAX_FRACTIONAL_ISSUE_MAGNITUDE = 1e6;
+export const MIN_ISSUE_STEP = 1e-6;
+/** Guaranteed minimum counterparty review/contest window after every `SUBMIT_EXECUTION_PROOF` (`N1`, `v1.5.0`). */
+export const MIN_EXECUTION_CONTEST_WINDOW_MS = DAY;
+/** Guaranteed minimum obligor cure window after every `CONTEST_EXECUTION` while proofs remain (`v1.5.0`). */
+export const MIN_EXECUTION_CURE_WINDOW_MS = DAY;
+/** Maximum execution proof submissions (initial + cures) per obligor (`N1`, `v1.5.0`). */
+export const MAX_EXECUTION_PROOFS_PER_OBLIGOR = 3;
+/** Cap on the total deadline extension a dispute can receive for platform outages (security review CR2-6). */
+export const MAX_OUTAGE_EXTENSION_MS = 48 * HOUR;
 /**
  * Issue ids are short lowerCamelCase identifiers (security review CR2-7): they become JSON keys in offers,
  * mandates and outcome documents, so they must not carry free text. Stored disputes with older ids still load

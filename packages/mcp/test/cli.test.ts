@@ -18,7 +18,10 @@ import {
 import { MCP_CLI_VERSION, parseBoundSpec, parseDurationMs, runCli } from "../src/cli.ts";
 import { validateConfiguredMandates } from "../src/index.ts";
 
-function captureCli(argv: string[], opts: { home: string; now?: () => number; env?: NodeJS.ProcessEnv } = { home: tmpdir() }) {
+function captureCli(
+  argv: string[],
+  opts: { home: string; now?: () => number; env?: NodeJS.ProcessEnv; fetchImpl?: typeof fetch } = { home: tmpdir() },
+) {
   const out: string[] = [];
   const err: string[] = [];
   return runCli(argv, {
@@ -27,6 +30,7 @@ function captureCli(argv: string[], opts: { home: string; now?: () => number; en
     homedir: () => opts.home,
     now: opts.now ?? (() => 1_800_000_000_000),
     env: opts.env ?? {},
+    ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
   }).then((code) => ({ code, stdout: out.join("\n"), stderr: err.join("\n") }));
 }
 
@@ -340,6 +344,94 @@ describe("@agent-mediate/mcp setup & principal authority CLI", () => {
       });
       assert.equal(badCmd.status, 1);
       assert.match(badCmd.stderr, /unknown command "not-a-command"/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("doctor diagnoses key mode 0600, @target-uri signing, platformDid/rulesHash pins, and /v1/platform clock skew with 1-line remediations (GRW-03)", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "am-cli-doctor-"));
+    try {
+      const now = 1_800_000_000_000;
+      const dir = join(tmp, ".agent-mediate");
+
+      // 1. Missing key file -> exits 1 with exact `init` remediation
+      const missingRes = await captureCli(["doctor", "--offline", "--json"], { home: tmp, now: () => now });
+      assert.equal(missingRes.code, 1);
+      const missingJson = JSON.parse(missingRes.stdout) as { ok: boolean; checks: Array<{ id: string; status: string; remediation?: string }> };
+      assert.equal(missingJson.ok, false);
+      const keyFail = missingJson.checks.find((c) => c.id === "agent_key");
+      assert.equal(keyFail?.status, "fail");
+      assert.match(keyFail?.remediation ?? "", /init/);
+
+      // Initialize a real 0600 key
+      const initRes = await captureCli(["init", "--dir", dir, "--json"], { home: tmp, now: () => now });
+      assert.equal(initRes.code, 0, initRes.stderr);
+      const { keyFile } = JSON.parse(initRes.stdout) as { keyFile: string };
+
+      const prodDid = DEFAULT_PRODUCTION_PLATFORM_DIDS[PRODUCTION_API_URL]!;
+      const healthyFetch: typeof fetch = async () =>
+        new Response(
+          JSON.stringify({
+            did: prodDid,
+            rulesVersion: "1.4.0",
+            rulesHash: RULES_HASH,
+          }),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              date: new Date(now - 2_000).toUTCString(),
+            },
+          },
+        );
+
+      // 2. Healthy setup -> exits 0, all checks ok/skip
+      const okRes = await captureCli(["doctor", "--json"], { home: tmp, now: () => now, fetchImpl: healthyFetch });
+      assert.equal(okRes.code, 0, okRes.stderr);
+      const okJson = JSON.parse(okRes.stdout) as { ok: boolean; checks: Array<{ id: string; status: string }> };
+      assert.equal(okJson.ok, true);
+      for (const id of ["agent_key", "target_uri_signing", "platform_did_pin", "rules_hash_pin", "platform_remote_pins", "clock_skew"]) {
+        assert.equal(okJson.checks.find((c) => c.id === id)?.status, "ok", `expected ${id} ok`);
+      }
+
+      // 3. Bare apex URL warns about canonicalization to api subdomain
+      const apexWarn = await captureCli(["doctor", "--url", "https://ai-agents-mediation.com"], {
+        home: tmp,
+        now: () => now,
+        fetchImpl: healthyFetch,
+      });
+      assert.equal(apexWarn.code, 0);
+      assert.match(apexWarn.stdout, /\[WARN\] target_uri_signing/);
+      assert.match(apexWarn.stdout, /Fix: Set AGENT_MEDIATE_URL=https:\/\/api\.ai-agents-mediation\.com/);
+
+      // 4. Permissive key mode (0644) + >300s clock skew + mismatched platformDid -> exits 1 with 1-line Fix lines
+      if (process.platform !== "win32") {
+        chmodSync(keyFile, 0o644);
+      }
+      const skewedFetch: typeof fetch = async () =>
+        new Response(
+          JSON.stringify({
+            did: generateAgentKey().did,
+            rulesVersion: "1.4.0",
+            rulesHash: RULES_HASH,
+          }),
+          {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              date: new Date(now - 600_000).toUTCString(),
+            },
+          },
+        );
+      const badRes = await captureCli(["doctor"], { home: tmp, now: () => now, fetchImpl: skewedFetch });
+      assert.equal(badRes.code, 1);
+      if (process.platform !== "win32") {
+        assert.match(badRes.stdout, /chmod 0600/);
+      }
+      assert.match(badRes.stdout, /\[FAIL\] platform_remote_pins/);
+      assert.match(badRes.stdout, /\[FAIL\] clock_skew/);
+      assert.match(badRes.stdout, /Sync system NTP clock/);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

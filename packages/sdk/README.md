@@ -18,6 +18,8 @@ TypeScript / Node.js SDK for [Agent-Mediate](https://ai-agents-mediation.com) â€
 npm install @agent-mediate/sdk
 ```
 
+> **Transitive dependency note (`ws` / `REL-09`):** `@agent-mediate/sdk` depends on `viem` strictly for local, offline EIP-712 / EIP-3009 USDC authorization signing (`createX402Payer`) and never opens WebSocket connections (`ws` is an unused transitive dependency of `viem` / `isows`). Because npm root `overrides` do not ship inside published library manifests, consumers whose dependency scanners flag `ws < 8.23.0` (`GHSA-37g9-w4hg-h9qr` / `CVE-2026-140009`) can add `"overrides": { "ws": "^8.23.1" }` (or pnpm `pnpm.overrides` / Yarn `resolutions`) in their application's root `package.json`.
+
 ## Quickstart
 
 ```ts

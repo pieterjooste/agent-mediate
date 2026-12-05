@@ -70,7 +70,8 @@ export function didWebFromUrl(baseUrl: string): string {
     rawHost.startsWith(".") ||
     rawHost.endsWith(".") ||
     rawHost.startsWith("[") ||
-    !isValidAsciiDnsOrIpv4Host(rawHost)
+    !isValidAsciiDnsOrIpv4Host(rawHost) ||
+    (u.port !== "" && (Number(u.port) < 1 || Number(u.port) > 65535))
   ) {
     throw new Error("baseUrl must use a valid DNS hostname or IPv4 address");
   }

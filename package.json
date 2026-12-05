@@ -1,5 +1,6 @@
 {
   "name": "agent-mediate",
+  "version": "0.3.0",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
@@ -18,7 +19,8 @@
   },
   "devDependencies": {
     "@types/node": "^24.19.4",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "viem": "^2.58.8"
   },
   "overrides": {
     "ws": "^8.23.1"

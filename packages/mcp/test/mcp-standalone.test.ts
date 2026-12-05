@@ -552,13 +552,16 @@ describe("MCP standalone server & helper verification (zero server-app imports)"
       assert.equal(who1Data.hasConfiguredMandates, false);
       assert.equal(who1Data.requiresPrincipalIntake, true);
 
-      // Tool schema checks
+      // Tool schema checks (incl. ADX-08 < 25 KB budget & ADX-05 nested claim alias)
       const listed = await client1.listTools();
+      const toolsListBytes = Buffer.byteLength(JSON.stringify(listed), "utf8");
+      assert.ok(toolsListBytes < 25_000, `ADX-08: expected tools/list < 25000 bytes, got ${toolsListBytes}`);
       const fileTool = listed.tools.find((t) => t.name === "file_dispute");
       const joinTool = listed.tools.find((t) => t.name === "join_dispute");
       const offerTool = listed.tools.find((t) => t.name === "submit_offer");
       assert.ok(fileTool && joinTool && offerTool);
       assert.doesNotMatch(fileTool.description ?? "", /act as your own principal/i);
+      assert.ok("claim" in (fileTool.inputSchema.properties as Record<string, unknown>), "ADX-05: file_dispute exposes nested claim alias");
       for (const tool of [fileTool, joinTool, offerTool]) {
         const props = tool.inputSchema.properties as Record<string, unknown>;
         assert.ok("principalConfirmed" in props, `${tool.name} exposes principalConfirmed`);

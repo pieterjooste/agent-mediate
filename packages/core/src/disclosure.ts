@@ -11,7 +11,7 @@
 import { canonicalJson, RULES_VERSION, sha256Hex } from "./canonical.ts";
 import { gapBucket, other, ownEntry, utility } from "./mechanism.ts";
 import { MAX_EVIDENCE_PER_PARTY, nextDeadline, partyProposal } from "./machine.ts";
-import { MAX_MANDATE_UPDATES, withinMandate } from "./validation.ts";
+import { MAX_EXECUTION_PROOFS_PER_OBLIGOR, MAX_MANDATE_UPDATES, withinMandate } from "./validation.ts";
 import {
   computeOutcomeHash,
   computeTermsHash,
@@ -477,9 +477,11 @@ export function nextActionsFor(state: DisputeState, party: Party): string[] {
       if (ex.improvement?.status === "OPEN" && ex.improvement.responses[party] === null) {
         actions.push("respond_improvement");
       }
+      const myProofCount = ex.proofCounts?.[party] ?? (ex.proofs[party] ? 1 : 0);
       if (
         ex.obligors.includes(party) &&
         !ex.confirmed[party] &&
+        myProofCount < MAX_EXECUTION_PROOFS_PER_OBLIGOR &&
         (!ex.proofs[party] || Boolean(ex.contested?.[party] && !ex.contested[party]!.proofReplaced))
       ) {
         actions.push("submit_execution_proof");

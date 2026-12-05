@@ -3514,7 +3514,7 @@ def _extract_did_candidates_from_card(
                 continue
             try:
                 pad = "=" * ((4 - (len(prot) % 4)) % 4)
-                hdr = json.loads(base64.urlsafe_b64decode(prot + pad).decode("utf-8"))
+                hdr = loads_jcs_json(base64.urlsafe_b64decode(prot + pad).decode("utf-8"))
                 if not isinstance(hdr, Mapping):
                     continue
                 kid = hdr.get("kid")
@@ -3575,7 +3575,7 @@ def _inspect_agent_card_origin_claims(
                 continue
             try:
                 pad = "=" * ((4 - (len(prot) % 4)) % 4)
-                hdr = json.loads(base64.urlsafe_b64decode(prot + pad).decode("utf-8"))
+                hdr = loads_jcs_json(base64.urlsafe_b64decode(prot + pad).decode("utf-8"))
                 if not isinstance(hdr, Mapping):
                     return True, False
                 if "jku" in hdr and hdr.get("jku") is not None:
@@ -3730,7 +3730,7 @@ def discover_respondent(
         )
         if honours_res is not None:
             try:
-                body = json.loads(honours_res.body)
+                body = loads_jcs_json(honours_res.body)
                 now_ts = clock()
                 att = body.get("signedAttestation") if isinstance(body, Mapping) else None
                 doc = att.get("document") if isinstance(att, Mapping) else None
@@ -3772,7 +3772,7 @@ def discover_respondent(
                             "application/json",
                         )
                         if kh_res is not None:
-                            kh = json.loads(kh_res.body)
+                            kh = loads_jcs_json(kh_res.body)
                             if (
                                 isinstance(kh, Mapping)
                                 and verify_key_history(
@@ -3865,7 +3865,7 @@ def discover_respondent(
     parsed_card: Optional[Dict[str, Any]] = None
     if card_res is not None and card_url is not None:
         try:
-            c = json.loads(card_res.body)
+            c = loads_jcs_json(card_res.body)
             if isinstance(c, dict) and not _inspect_agent_card_origin_claims(c, origin, allowed_did_webs, False)[0]:
                 parsed_card = c
                 if card_from_link_header:
@@ -3882,7 +3882,7 @@ def discover_respondent(
     did_res = get_from_target(did_doc_url, "application/did+ld+json, application/json")
     if did_res is not None:
         try:
-            did_doc = json.loads(did_res.body)
+            did_doc = loads_jcs_json(did_res.body)
             if isinstance(did_doc, dict):
                 if expected_did_web:
                     contact["didWeb"] = expected_did_web
@@ -3925,7 +3925,7 @@ def discover_respondent(
                                 linked_card = get_from_target(ep, "application/json")
                                 if linked_card is not None:
                                     try:
-                                        c = json.loads(linked_card.body)
+                                        c = loads_jcs_json(linked_card.body)
                                         if isinstance(c, dict) and not _inspect_agent_card_origin_claims(c, origin, allowed_did_webs, False)[0]:
                                             parsed_card = c
                                             contact["a2aCardUrl"] = ep

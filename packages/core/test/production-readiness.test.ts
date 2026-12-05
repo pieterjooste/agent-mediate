@@ -36,9 +36,9 @@ import {
 import { CLAIMANT, CONTRACT, mandate, REFUND, RESPONDENT, SALT, T0 } from "./helpers.ts";
 
 describe("2026-11-11 production-readiness: @agent-mediate/core", () => {
-  it("preserves RULES_VERSION 1.4.0 and RULES_HASH invariant", () => {
-    assert.equal(RULES_VERSION, "1.4.0");
-    assert.equal(RULES_HASH, "10b48aa0d8a4a71808f5550f951ad128aa0af44b775b2c88c73ddb1dd1cee173");
+  it("preserves RULES_VERSION 1.5.0 and RULES_HASH invariant", () => {
+    assert.equal(RULES_VERSION, "1.5.0");
+    assert.equal(RULES_HASH, "d3d37841145623dc215cbfff36e18916d92e0c8d0fb40c69d233a66cc105cff5");
   });
 
   it("PR-CORE-M1: canonicalJson rejects non-plain objects instead of serializing them as {}", () => {

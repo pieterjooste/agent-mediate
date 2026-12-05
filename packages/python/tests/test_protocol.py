@@ -425,7 +425,18 @@ class PythonProtocolTests(unittest.TestCase):
         self.assertFalse(verify_checkpoint_inclusion(leaves[4], swapped_n2, root5, expected_total_leaves=5))
         flipped_side = {**proof_idx4, "siblings": [{"side": "right", "hash": left_sub}]}
         self.assertFalse(verify_checkpoint_inclusion(leaves[4], flipped_side, root5, expected_total_leaves=5))
-        self.assertFalse(verify_checkpoint_inclusion(None, None, "bad"))  # type: ignore[arg-type]
+        self.assertFalse(verify_checkpoint_inclusion(None, None, "bad", expected_total_leaves=1))  # type: ignore[arg-type]
+        self.assertFalse(verify_checkpoint_inclusion(leaves[4], proof_idx4, root5, expected_total_leaves=None))  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            verify_checkpoint_inclusion(leaves[4], proof_idx4, root5)  # type: ignore[call-arg]
+        # MPC-05: malformed IPv6 & invalid-port URLs return ok=False without raising ValueError
+        for bad_target in ("https://[::1];p/join", "https://[bad::ipv6::1]/v1/disputes", "https://example.com:99999/v1/disputes"):
+            res_target = verify_dispute_action_target(
+                {"method": "POST", "targetUri": bad_target},
+                expected_dispute_id="dsp_a",
+                expected_action="join_dispute",
+            )
+            self.assertFalse(res_target["ok"], bad_target)
 
         # 7. Request covered-component allowlist (M1) & dispute/action target binding (M6)
         withdraw_url = "https://api.mediate.example/v1/disputes/dsp_a/withdraw"
@@ -934,7 +945,8 @@ class PythonProtocolTests(unittest.TestCase):
             {"weights": {"a": 0.699, "b": 0.301}, "walkaway": {"a": 62, "b": 25}},
         )
         self.assertTrue(m1_open["ok"])
-        self.assertFalse(m1_open["expectedProposal"]["settles"])
+        self.assertTrue(m1_open["expectedProposal"]["settles"])
+        self.assertEqual(m1_open["expectedProposal"]["views"]["claimant"], {"a": 62, "b": 25})
 
         # 5. CR-SDK-L4: verify_public_audit_chain rejects bool/float seq and non-True redacted; audit() wraps malformed leaf
         h64 = "a" * 64

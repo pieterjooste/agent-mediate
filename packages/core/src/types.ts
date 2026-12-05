@@ -150,7 +150,7 @@ export type ReasonCode =
   /** A party failed to participate (no offer at all, or two missed rounds). */
   | "TIMEOUT"
   | "WITHDRAWN"
-  /** Final-offer determination opened but no reference was supplied before its deadline, or the winning offer exceeded a party's signed determination mandate (MECH-1). */
+  /** Final-offer determination had empty joint determination bounds, lacked a reference, or had no eligible final offer within both mandates (MECH-1, N4, N6). */
   | "DETERMINATION_FAILED";
 
 export type NoticeMethod =
@@ -277,6 +277,8 @@ export interface ExecutionState {
   deadline: number;
   obligors: Party[];
   proofs: Record<Party, { reference: string; at: number } | null>;
+  /** Keyed by obligor: total execution proof submissions recorded (capped at MAX_EXECUTION_PROOFS_PER_OBLIGOR, N1). */
+  proofCounts?: Partial<Record<Party, number>>;
   /** Keyed by obligor: has the counterparty confirmed that obligor's performance? */
   confirmed: Record<Party, boolean>;
   /** Keyed by obligor: has the counterparty contested that obligor's performance? (MECH-2) */

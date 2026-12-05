@@ -4,22 +4,21 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  check:
+  verify:
     name: TypeScript & Python Suites + Tarball Smoke Check
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -38,11 +37,14 @@ jobs:
       - name: Install dependencies (lifecycle scripts disabled)
         run: npm ci --ignore-scripts
 
-      - name: Audit production npm dependencies (IT5-P2-2)
-        run: npm audit --omit=dev --audit-level=high
+      - name: Verify production dependency tree & security audit (IT5-P2-2, REL-09)
+        run: |
+          npm ls --omit=dev >/dev/null
+          npm audit --omit=dev --audit-level=high
 
       - name: Verify publishable workspace tarballs and exports
         run: npm pack --dry-run -w @agent-mediate/core -w @agent-mediate/protocol -w @agent-mediate/sdk -w @agent-mediate/mcp
 
-      - name: Run typecheck, Python unit tests, and Node SDK/Core/Protocol test suite
+      - name: Run typecheck, Python unit tests, and Node/PGlite test suite
         run: npm run check
+

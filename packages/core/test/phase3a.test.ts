@@ -289,8 +289,7 @@ describe("MECH-8: offer-independent determination reference and weighted distanc
     h.round({ offer: { refundUsd: 920, serviceCreditUsd: 350 }, response: "reject" }, { offer: { refundUsd: 100, serviceCreditUsd: 20 }, response: "reject" });
     h.round({ offer: { refundUsd: 900, serviceCreditUsd: 250 }, response: "reject" }, { offer: { refundUsd: 150, serviceCreditUsd: 50 }, response: "reject" });
     assert.equal(h.state.status, "DETERMINATION");
-
-    h.send({ type: "SET_DETERMINATION_REFERENCE", actor: "system", terms: ref });
+    assert.deepEqual(h.state.determination?.reference, ref);
     h.send({ type: "SUBMIT_FINAL_OFFER", actor: "claimant", offer: cFinal });
     h.send({ type: "SUBMIT_FINAL_OFFER", actor: "respondent", offer: rFinal });
 
@@ -405,12 +404,8 @@ describe("D126: Resolving non-overlapping mandates (1 + A + C, v1.2.0)", () => {
     h.round({ offer: { refundUsd: 600 }, response: "reject" }, { offer: { refundUsd: 450 }, response: "reject" });
 
     assert.equal(h.state.status, "DETERMINATION", "disjoint voluntary bounds enter binding final-offer determination");
-    // Declared reference is midpoint(600, 450) = 520 (even grid index 52). Both parties submit final offers inside wider determinationBounds.
-    h.send({
-      type: "SET_DETERMINATION_REFERENCE",
-      actor: "system",
-      terms: declaredReferenceTerms([REFUND], { claimant: single(600), respondent: single(450) }),
-    });
+    // Under MPC-03 (v1.5.0), R* is symmetric Nash on D = [450, 600] = 520 (even grid index 52).
+    assert.deepEqual(h.state.determination?.reference, { refundUsd: 520 });
     h.send({ type: "SUBMIT_FINAL_OFFER", actor: "claimant", offer: { refundUsd: 530 } });
     h.send({ type: "SUBMIT_FINAL_OFFER", actor: "respondent", offer: { refundUsd: 500 } });
     assert.equal(h.state.status, "EXECUTION_PENDING");
@@ -516,7 +511,7 @@ describe("D126: Resolving non-overlapping mandates (1 + A + C, v1.2.0)", () => {
       respondentBounds: { refundUsd: { min: 0, max: 450 } },
       determination: { claimant: true, respondent: true },
       claimantDeterminationBounds: { refundUsd: { min: 600, max: 1000 } },
-      respondentDeterminationBounds: { refundUsd: { min: 0, max: 450 } },
+      respondentDeterminationBounds: { refundUsd: { min: 0, max: 520 } },
     });
     // Disallowed before BARGAINING
     expectError(
@@ -633,11 +628,8 @@ describe("D126: Resolving non-overlapping mandates (1 + A + C, v1.2.0)", () => {
     h.round({ offer: { refundUsd: 700 }, response: "reject" }, { offer: { refundUsd: 350 }, response: "reject" });
     h.round({ offer: { refundUsd: 600 }, response: "reject" }, { offer: { refundUsd: 450 }, response: "reject" });
     assert.equal(h.state.status, "DETERMINATION");
-    h.send({
-      type: "SET_DETERMINATION_REFERENCE",
-      actor: "system",
-      terms: declaredReferenceTerms([REFUND], { claimant: single(600), respondent: single(450) }),
-    });
+    // D at DETERMINATION_OPENED was [510, 520] -> frozen R* = 520; widening in DETERMINATION must NOT shift R*.
+    assert.deepEqual(h.state.determination?.reference, { refundUsd: 520 });
     h.send({
       type: "UPDATE_MANDATE",
       actor: "respondent",
@@ -646,6 +638,7 @@ describe("D126: Resolving non-overlapping mandates (1 + A + C, v1.2.0)", () => {
         determinationBounds: { refundUsd: { min: 0, max: 560 } },
       }),
     });
+    assert.deepEqual(h.state.determination?.reference, { refundUsd: 520 }, "UPDATE_MANDATE in DETERMINATION never shifts frozen R*");
     h.send({ type: "SUBMIT_FINAL_OFFER", actor: "claimant", offer: { refundUsd: 530 } });
     h.send({ type: "SUBMIT_FINAL_OFFER", actor: "respondent", offer: { refundUsd: 510 } });
     assert.equal(h.state.status, "EXECUTION_PENDING");

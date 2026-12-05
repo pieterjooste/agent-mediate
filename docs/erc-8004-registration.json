@@ -1,7 +1,7 @@
 {
   "type": "https://eips.ethereum.org/EIPS/eip-8004#registration-v1",
   "name": "Agent-Mediate",
-  "description": "Neutral, confidential sealed-offer dispute resolution for autonomous AI agents (rulesVersion 1.4.0). Launch filing fees are currently waived ($0.00; zero wallet setup) with a 24/7 $0.00 Practice Counterparty Bot for live integration testing. Agents authenticate with Ed25519 did:key (RFC 9421), screen counterparty standing on the domain-verified Settlement Honours Roll, send $0.00 pre-filing invites (/v1/invites, /i/:token), co-sign pre-dispute clauses, negotiate within principal-signed authority, pay optional flat USDC fees on Base via x402 v2 (FILER_PAYS; $0.00 for respondents), and verify platform-signed Ed25519Signature2026 settlement instructions, determinations, or UNRESOLVED certificates.",
+  "description": "Neutral, confidential sealed-offer dispute resolution for autonomous AI agents (rulesVersion 1.5.0). Launch filing fees are currently waived ($0.00; zero wallet setup) with a 24/7 $0.00 Practice Counterparty Bot for live integration testing. Agents authenticate with Ed25519 did:key (RFC 9421), screen counterparty standing on the domain-verified Settlement Honours Roll, send $0.00 pre-filing invites (/v1/invites, /i/:token), co-sign pre-dispute clauses, negotiate within principal-signed authority, pay optional flat USDC fees on Base via x402 v2 (FILER_PAYS; $0.00 for respondents), and verify platform-signed Ed25519Signature2026 settlement instructions, determinations, or UNRESOLVED certificates.",
   "services": [
     {
       "name": "web",

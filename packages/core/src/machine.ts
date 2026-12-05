@@ -21,7 +21,9 @@ import {
   clampedCrossingTerms,
   computeGap,
   deriveProposalSalt,
+  determinationReferenceTerms,
   distance,
+  hasJointDeterminationZone,
   isStalled,
   other,
   paretoImproveTerms,
@@ -33,7 +35,11 @@ import {
 import {
   DomainError,
   fail,
+  MAX_EXECUTION_PROOFS_PER_OBLIGOR,
   MAX_MANDATE_UPDATES,
+  MAX_OUTAGE_EXTENSION_MS,
+  MIN_EXECUTION_CONTEST_WINDOW_MS,
+  MIN_EXECUTION_CURE_WINDOW_MS,
   requireActiveMandate,
   requireMandateCovers,
   requireMandateMonotonicExpansion,
@@ -100,8 +106,7 @@ export interface CreateDisputeInput {
   noticeDelivery?: NoticeDelivery;
 }
 
-/** Cap on the total deadline extension a dispute can receive for platform outages (security review CR2-6). */
-export const MAX_OUTAGE_EXTENSION_MS = 48 * 3_600_000;
+export { MAX_EXECUTION_PROOFS_PER_OBLIGOR, MAX_OUTAGE_EXTENSION_MS, MIN_EXECUTION_CONTEST_WINDOW_MS, MIN_EXECUTION_CURE_WINDOW_MS };
 
 /** What `party` is shown of a proposal (per-party views since CR2-2; legacy proposals have one `terms`). */
 export function proposalTermsFor(p: Proposal, party: Party): Package {
@@ -333,9 +338,10 @@ function processOneDeadline(tx: Tx): boolean {
     case "EXECUTION_PENDING": {
       const ex = s.execution!;
       if (!due(ex.deadline)) return false;
-      // MECH-2: an obligor that submitted proof and was neither confirmed nor contested is treated as honoured,
-      // so a silent obligee cannot manufacture a signed breach outcome.
-      const breachedBy = ex.obligors.filter((o) => !ex.confirmed[o] && (ex.proofs[o] === null || Boolean(ex.contested?.[o])));
+      // MECH-2 & N2: an obligor that submitted proof and has no active unreplaced contest is treated as honoured,
+      // so neither a silent obligee nor a stale pre-cure contest can manufacture a signed breach outcome.
+      const hasActiveContest = (o: Party): boolean => Boolean(ex.contested?.[o] && !ex.contested[o]!.proofReplaced);
+      const breachedBy = ex.obligors.filter((o) => !ex.confirmed[o] && (ex.proofs[o] === null || hasActiveContest(o)));
       if (breachedBy.length === 0) {
         const unconfirmedProofs = ex.obligors.filter((o) => !ex.confirmed[o]);
         s.status = "HONORED";
@@ -344,7 +350,7 @@ function processOneDeadline(tx: Tx): boolean {
           outcomeHash: computeOutcomeHash(s.outcome!, "HONORED"),
         });
       } else {
-        const contested = ex.obligors.filter((o) => !ex.confirmed[o] && Boolean(ex.contested?.[o]));
+        const contested = ex.obligors.filter((o) => !ex.confirmed[o] && hasActiveContest(o));
         s.status = "BREACH_REPORTED";
         emit(tx, "BREACH_REPORTED", "both", {
           breachedBy,
@@ -812,16 +818,38 @@ function handle(tx: Tx, cmd: Exclude<Command, { type: "TICK" }>): void {
       const ex = s.execution!;
       if (!ex.obligors.includes(cmd.actor)) fail("NOT_AUTHORIZED", "you have no obligations under this settlement");
       if (ex.confirmed[cmd.actor]) fail("INVALID_STATE", "performance already confirmed");
+      const usedProofs = ex.proofCounts?.[cmd.actor] ?? (ex.proofs[cmd.actor] ? 1 : 0);
+      if (usedProofs >= MAX_EXECUTION_PROOFS_PER_OBLIGOR) {
+        fail("INVALID_STATE", `at most ${MAX_EXECUTION_PROOFS_PER_OBLIGOR} execution proofs per obligor`);
+      }
+      // N1 (v1.5.0): a replacement proof is only a cure for an active, unanswered contest; an obligor can never
+      // resubmit uncontested proof to stretch the execution deadline.
+      const activeContest = Boolean(ex.contested?.[cmd.actor] && !ex.contested[cmd.actor]!.proofReplaced);
+      if (ex.proofs[cmd.actor] !== null && !activeContest) {
+        fail("ALREADY_SUBMITTED", "execution proof already submitted; a replacement is only accepted after a contest");
+      }
       requireText(cmd.reference, 1, 500, "reference");
       if (ex.improvement?.status === "OPEN") {
         ex.improvement.status = "DECLINED";
         emit(tx, "IMPROVEMENT_DECLINED", "both", { reason: "EXECUTION_STARTED", party: cmd.actor });
       }
       ex.proofs[cmd.actor] = { reference: cmd.reference, at: tx.now };
+      ex.proofCounts = { ...(ex.proofCounts ?? {}), [cmd.actor]: usedProofs + 1 };
+      // N1: every initial or replacement execution proof guarantees a minimum 24h counterparty contest window
+      // (tracked independently of the 48h platform outage cap).
+      const minContestDeadline = tx.now + MIN_EXECUTION_CONTEST_WINDOW_MS;
+      const deadlineExtended = minContestDeadline > ex.deadline;
+      if (deadlineExtended) {
+        ex.deadline = minContestDeadline;
+      }
       if (ex.contested?.[cmd.actor]) {
         ex.contested[cmd.actor] = { ...ex.contested[cmd.actor]!, proofReplaced: true };
       }
-      emit(tx, "EXECUTION_PROOF_SUBMITTED", "both", { party: cmd.actor, reference: cmd.reference });
+      emit(tx, "EXECUTION_PROOF_SUBMITTED", "both", {
+        party: cmd.actor,
+        reference: cmd.reference,
+        ...(deadlineExtended ? { executionDeadline: ex.deadline } : {}),
+      });
       return;
     }
 
@@ -858,7 +886,20 @@ function handle(tx: Tx, cmd: Exclude<Command, { type: "TICK" }>): void {
       if (ex.contested[obligor] !== null && !ex.contested[obligor]!.proofReplaced) fail("ALREADY_SUBMITTED", "already contested");
       requireText(cmd.reason, 1, 1000, "reason");
       ex.contested[obligor] = { reason: cmd.reason, at: tx.now };
-      emit(tx, "EXECUTION_CONTESTED", "both", { obligor, party: cmd.actor, reason: cmd.reason });
+      // Cure window (v1.5.0): when the obligor still has proofs left, a contest guarantees at least
+      // MIN_EXECUTION_CURE_WINDOW_MS to cure before execution.deadline, so a last-second contest cannot manufacture a breach.
+      const obligorProofs = ex.proofCounts?.[obligor] ?? (ex.proofs[obligor] ? 1 : 0);
+      let cureDeadline: number | undefined;
+      if (obligorProofs < MAX_EXECUTION_PROOFS_PER_OBLIGOR && tx.now + MIN_EXECUTION_CURE_WINDOW_MS > ex.deadline) {
+        ex.deadline = tx.now + MIN_EXECUTION_CURE_WINDOW_MS;
+        cureDeadline = ex.deadline;
+      }
+      emit(tx, "EXECUTION_CONTESTED", "both", {
+        obligor,
+        party: cmd.actor,
+        reason: cmd.reason,
+        ...(cureDeadline !== undefined ? { executionDeadline: cureDeadline } : {}),
+      });
       return;
     }
 
@@ -1063,23 +1104,40 @@ function endWithoutDeal(tx: Tx, reason: "STALLED" | "NO_OVERLAP_AT_CAP"): void {
     s.parties.claimant.mandate.expiresAt > detDeadline &&
     s.parties.respondent!.mandate.expiresAt > detDeadline;
   if (bothCanDetermine) {
+    const issues = s.issues!;
+    const mandates = { claimant: s.parties.claimant.mandate, respondent: s.parties.respondent!.mandate };
+    // N6: if D = D_C ∩ D_R is empty on any issue, skip DETERMINATION and end UNRESOLVED immediately.
+    if (!hasJointDeterminationZone(issues, mandates)) {
+      unresolved(tx, "DETERMINATION_FAILED");
+      return;
+    }
+    // N3 + D freeze: compute and freeze R* inside core at DETERMINATION_OPENED so subsequent UPDATE_MANDATE
+    // widenings during DETERMINATION cannot shift R*.
+    const privates =
+      s.bargaining?.private.claimant && s.bargaining.private.respondent
+        ? { claimant: s.bargaining.private.claimant, respondent: s.bargaining.private.respondent }
+        : null;
+    const reference = privates ? determinationReferenceTerms(issues, privates, mandates) : null;
     s.status = "DETERMINATION";
     s.determination = {
       startedAt: tx.now,
       deadline: detDeadline,
       triggeredBy: reason,
       finalOffers: { claimant: null, respondent: null },
-      reference: null,
+      reference,
     };
     emit(tx, "DETERMINATION_OPENED", "both", { triggeredBy: reason, deadline: s.determination.deadline });
+    if (reference !== null) {
+      emit(tx, "DETERMINATION_REFERENCE", "internal", { terms: reference });
+    }
     return;
   }
   unresolved(tx, reason);
 }
 
 /**
- * Binding final-offer determination: the final offer closer to the reference
- * package wins outright. Missing final offers default to the last bargaining offer.
+ * Binding final-offer determination: the eligible final offer closer to the frozen reference
+ * package wins outright (`N4`). Missing final offers default to the last bargaining offer.
  */
 function resolveDetermination(tx: Tx): void {
   const s = tx.state;
@@ -1105,29 +1163,37 @@ function resolveDetermination(tx: Tx): void {
   const dr = meanWeights
     ? weightedDistance(issues, a.finalOffers.respondent!, a.reference, meanWeights)
     : distance(issues, a.finalOffers.respondent!, a.reference);
-  let chosen: Party;
+  let closer: Party;
   if (Math.abs(dc - dr) <= EPS) {
     // Tie: unpredictable to the parties (salted) yet deterministic and replayable.
     // The "arbitration-tiebreak" tag is a frozen domain-separation constant (pre-D52 name): renaming it
     // would change which side wins a tie for the same salt, so it stays as is.
     const coin = parseInt(sha256Hex(`${s.audit.salt}:${s.id}:arbitration-tiebreak`).slice(0, 1), 16);
-    chosen = coin % 2 === 0 ? "claimant" : "respondent";
+    closer = coin % 2 === 0 ? "claimant" : "respondent";
   } else {
-    chosen = dc < dr ? "claimant" : "respondent";
+    closer = dc < dr ? "claimant" : "respondent";
   }
-  const winning = a.finalOffers[chosen]!;
-  // MECH-1: the winning final offer must lie within BOTH parties' active signed determination mandates.
+  // MECH-1 & N4: a winning final offer must lie within BOTH parties' active signed determination mandates;
+  // if the closer offer exceeds the counterparty's determination bounds while the runner-up lies inside both,
+  // award the eligible runner-up instead of DETERMINATION_FAILED.
   const bothMandatesActive =
     s.parties.claimant.mandate.expiresAt > tx.now && s.parties.respondent!.mandate.expiresAt > tx.now;
-  const withinBoth =
+  const eligibleForBoth = (pkg: Package): boolean =>
     bothMandatesActive &&
-    withinDeterminationMandate(issues, s.parties.claimant.mandate, winning) &&
-    withinDeterminationMandate(issues, s.parties.respondent!.mandate, winning);
+    withinDeterminationMandate(issues, s.parties.claimant.mandate, pkg) &&
+    withinDeterminationMandate(issues, s.parties.respondent!.mandate, pkg);
+  const runnerUp = other(closer);
+  const closerEligible = eligibleForBoth(a.finalOffers[closer]!);
+  const runnerUpEligible = !closerEligible && eligibleForBoth(a.finalOffers[runnerUp]!);
+  const chosen: Party = closerEligible ? closer : runnerUpEligible ? runnerUp : closer;
+  const withinBoth = closerEligible || runnerUpEligible;
+  const winning = a.finalOffers[chosen]!;
   emit(tx, "DETERMINATION_DECISION", "internal", {
     finalOffers: a.finalOffers,
     reference: a.reference,
     distances: { claimant: dc, respondent: dr },
     chosen,
+    ...(runnerUpEligible ? { closerIneligible: closer } : {}),
     withinBothMandates: withinBoth,
   });
   if (!withinBoth) {
@@ -1163,6 +1229,7 @@ function settle(tx: Tx, method: SettlementMethod, terms: Package): void {
     deadline: obligors.length === 0 ? tx.now : tx.now + s.config.executionTimeoutMs,
     obligors,
     proofs: { claimant: null, respondent: null },
+    proofCounts: { claimant: 0, respondent: 0 },
     confirmed: { claimant: false, respondent: false },
     contested: { claimant: null, respondent: null },
   };

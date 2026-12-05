@@ -17,8 +17,8 @@ import { CLAIMANT, CONTRACT, DAY, expectError, Harness, mandate, MIN, REFUND, RE
 
 describe("CR3 core state-machine & audit-chain invariants", () => {
   it("preserves frozen RULES_VERSION and RULES_HASH invariants", () => {
-    assert.equal(RULES_VERSION, "1.4.0");
-    assert.equal(RULES_HASH, "10b48aa0d8a4a71808f5550f951ad128aa0af44b775b2c88c73ddb1dd1cee173");
+    assert.equal(RULES_VERSION, "1.5.0");
+    assert.equal(RULES_HASH, "d3d37841145623dc215cbfff36e18916d92e0c8d0fb40c69d233a66cc105cff5");
   });
 
   it("CR3-SVC-M1: UPDATE_MANDATE emits zero audit events, CONFIRM_ISSUES always emits MANDATE_REGISTERED, and ROUND_SUBMISSION / FINAL_OFFER fold mandate + mandateUpdates", () => {
@@ -107,7 +107,6 @@ describe("CR3 core state-machine & audit-chain invariants", () => {
     assert.equal(rUpdate2.events.length, 0);
     h.state = rUpdate2.state;
 
-    h.send({ type: "SET_DETERMINATION_REFERENCE", actor: "system", terms: { refundUsd: 600 } });
     h.send({ type: "SUBMIT_FINAL_OFFER", actor: "claimant", offer: { refundUsd: 650 } });
     h.send({ type: "SUBMIT_FINAL_OFFER", actor: "respondent", offer: { refundUsd: 550 } });
     assert.equal(h.state.status, "EXECUTION_PENDING");

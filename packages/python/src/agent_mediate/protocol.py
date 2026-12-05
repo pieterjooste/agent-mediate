@@ -357,7 +357,11 @@ def verify_dispute_action_target(
             return {"ok": False, "reason": "proof targetUri does not match expected baseUrl"}
         rest = target_uri[len(base) :]
     else:
-        parsed = urlsplit(target_uri)
+        try:
+            parsed = urlsplit(target_uri)
+            _ = parsed.port
+        except ValueError:
+            return {"ok": False, "reason": "proof targetUri is not a valid URL"}
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             return {"ok": False, "reason": "proof targetUri is not a valid URL"}
         if parsed.username is not None or parsed.password is not None:
@@ -1962,7 +1966,7 @@ def verify_agent_card_signature(card: Mapping[str, Any], expected_did_key: str) 
             if not _B64URL_RE.fullmatch(prot) or not _B64URL_RE.fullmatch(sig):
                 continue
             try:
-                header = json.loads(_b64url_decode(prot).decode("utf-8"))
+                header = loads_jcs_json(_b64url_decode(prot).decode("utf-8"))
             except Exception:
                 continue
             if not isinstance(header, dict) or header.get("alg") != "EdDSA" or "crit" in header:
@@ -2074,7 +2078,7 @@ def verify_checkpoint_inclusion(
     proof: Mapping[str, Any],
     expected_merkle_root: str,
     *,
-    expected_total_leaves: Optional[int] = None,
+    expected_total_leaves: int,
 ) -> bool:
     try:
         if not isinstance(leaf, Mapping) or not isinstance(proof, Mapping):
@@ -2096,9 +2100,14 @@ def verify_checkpoint_inclusion(
         idx = proof.get("leafIndex")
         if not isinstance(total, int) or isinstance(total, bool) or total < 1 or total > _MAX_SAFE_INT:
             return False
-        if expected_total_leaves is not None:
-            if not isinstance(expected_total_leaves, int) or isinstance(expected_total_leaves, bool) or total != expected_total_leaves:
-                return False
+        if (
+            not isinstance(expected_total_leaves, int)
+            or isinstance(expected_total_leaves, bool)
+            or expected_total_leaves < 1
+            or expected_total_leaves > _MAX_SAFE_INT
+            or total != expected_total_leaves
+        ):
+            return False
         if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0 or idx >= total:
             return False
         siblings = proof.get("siblings")
@@ -2220,12 +2229,15 @@ def _utility(issues: Sequence[Mapping[str, Any]], weights: Mapping[str, float], 
     return u
 
 
+_MAX_SAFE_HALF_INPUT = ((1 << 53) - 1) // 2
+
+
 def _snap_idx_tolerance(issue: Mapping[str, Any], v: float, idx: float) -> float:
     st = float(issue["step"])
     ulp_idx = (16.0 * sys.float_info.epsilon * (abs(v) + abs(float(issue["min"])) + _issue_range(issue))) / st + (
         8.0 * sys.float_info.epsilon * max(1.0, abs(idx))
     )
-    base = _EPS if (_is_exact_int_number(issue["min"]) and _is_exact_int_number(issue["step"])) else max(_EPS, _EPS / st)
+    base = _EPS / st
     return min(0.25, base + ulp_idx)
 
 
@@ -2233,13 +2245,34 @@ def _snap(issue: Mapping[str, Any], v: float, mode: str) -> float:
     if (
         _is_exact_int_number(issue["min"])
         and _is_exact_int_number(issue["step"])
-        and _is_exact_int_number(v)
-        and int(v) >= int(issue["min"])
-        and int(v) <= int(issue["max"])
-        and (int(v) - int(issue["min"])) % int(issue["step"]) == 0
+        and _is_exact_int_number(issue["max"])
+        and math.isfinite(v)
+        and abs(v) <= _MAX_SAFE_HALF_INPUT
+        and _is_exact_int_number(v * 2.0)
     ):
-        iv = int(v)
-        return 0 if iv == 0 else iv
+        v2 = int(_js_round(v * 2.0))
+        min_i = int(issue["min"])
+        max_i = int(issue["max"])
+        step_i = int(issue["step"])
+        min2 = min_i * 2
+        max2 = max_i * 2
+        if v2 <= min2:
+            return 0 if min_i == 0 else min_i
+        if v2 >= max2:
+            return 0 if max_i == 0 else max_i
+        step2 = step_i * 2
+        diff2 = v2 - min2
+        q = diff2 // step2
+        rem2 = diff2 % step2
+        if mode == "floor":
+            idx_i = q
+        elif mode == "ceil":
+            idx_i = q if rem2 == 0 else q + 1
+        else:
+            idx_i = q if rem2 < step_i else (q + 1 if rem2 > step_i else (q if q % 2 == 0 else q + 1))
+        r_int = min_i + idx_i * step_i
+        return 0 if r_int == 0 else r_int
+
     idx = (v - float(issue["min"])) / float(issue["step"])
     tol = _snap_idx_tolerance(issue, v, idx)
     if mode == "floor":
@@ -2259,6 +2292,25 @@ def _snap(issue: Mapping[str, Any], v: float, mode: str) -> float:
         r_int = int(issue["min"]) + i * int(issue["step"])
         return 0 if r_int == 0 else r_int
     return _clean(float(issue["min"]) + i * float(issue["step"]))
+
+
+def _snap_bounds_inward(issue: Mapping[str, Any], raw_min: float, raw_max: float) -> Optional[Dict[str, float]]:
+    mn = float(issue["min"])
+    mx = float(issue["max"])
+    st = float(issue["step"])
+    clamped_lo = max(mn, raw_min)
+    clamped_hi = min(mx, raw_max)
+    if clamped_lo > clamped_hi + _EPS:
+        return None
+    g_min = _snap(issue, clamped_lo, "ceil")
+    g_max = _snap(issue, clamped_hi, "floor")
+    if float(g_min) < clamped_lo - _EPS and float(g_min) < mx:
+        g_min = _snap(issue, float(g_min) + st, "nearest")
+    if float(g_max) > clamped_hi + _EPS and float(g_max) > mn:
+        g_max = _snap(issue, float(g_max) - st, "nearest")
+    if float(g_min) < clamped_lo - _EPS or float(g_max) > clamped_hi + _EPS or float(g_min) > float(g_max) + _EPS:
+        return None
+    return {"min": min(g_min, g_max), "max": g_max}
 
 
 def _midpoint_package(issues: Sequence[Mapping[str, Any]], a: Mapping[str, float], b: Mapping[str, float]) -> Dict[str, float]:
@@ -2293,14 +2345,12 @@ def _share_box_from_limits(
         if not b:
             box[iid] = {"lo": 0.0, "hi": 1.0, "minVal": issue["min"], "maxVal": issue["max"]}
             continue
-        g_min = _snap(issue, max(float(issue["min"]), float(b["min"])), "ceil")
-        g_max = _snap(issue, min(float(issue["max"]), float(b["max"])), "floor")
-        if g_min > g_max + _EPS:
+        snapped = _snap_bounds_inward(issue, float(b["min"]), float(b["max"]))
+        if snapped is None:
             return None
-        clamped_min = min(g_min, g_max)
-        s_min = _claimant_share(issue, clamped_min)
-        s_max = _claimant_share(issue, g_max)
-        box[iid] = {"lo": min(s_min, s_max), "hi": max(s_min, s_max), "minVal": clamped_min, "maxVal": g_max}
+        s_min = _claimant_share(issue, float(snapped["min"]))
+        s_max = _claimant_share(issue, float(snapped["max"]))
+        box[iid] = {"lo": min(s_min, s_max), "hi": max(s_min, s_max), "minVal": snapped["min"], "maxVal": snapped["max"]}
     return box
 
 
@@ -2380,7 +2430,23 @@ def _nash_on_box(
     rr: float,
     split: float,
     box: Mapping[str, Mapping[str, float]],
+    extra_candidates: Optional[Sequence[Mapping[str, float]]] = None,
 ) -> Optional[Dict[str, float]]:
+    primary_pkg, continuous_base = _nash_on_box_primary(issues, wc, wr, rc, rr, split, box)
+    if primary_pkg is not None:
+        return primary_pkg
+    return _nash_fallback_on_box(issues, wc, wr, rc, rr, split, box, continuous_base, extra_candidates)
+
+
+def _nash_on_box_primary(
+    issues: Sequence[Mapping[str, Any]],
+    wc: Mapping[str, float],
+    wr: Mapping[str, float],
+    rc: float,
+    rr: float,
+    split: float,
+    box: Mapping[str, Mapping[str, float]],
+) -> Tuple[Optional[Dict[str, float]], Optional[Dict[str, float]]]:
     def is_fixed(i: Mapping[str, Any]) -> bool:
         iv = box[str(i["id"])]
         return float(iv["maxVal"]) - float(iv["minVal"]) <= _EPS
@@ -2425,7 +2491,8 @@ def _nash_on_box(
         for issue in zero_weight_movable:
             vb = box_value_bounds(issue)
             single[str(issue["id"])] = min(vb["max"], max(vb["min"], _snap(issue, (float(vb["min"]) + float(vb["max"])) / 2.0, "nearest")))
-        return order_like(single) if feasible(_utility(issues, wc, single, "claimant"), _utility(issues, wr, single, "respondent")) else None
+        ok_single = feasible(_utility(issues, wc, single, "claimant"), _utility(issues, wr, single, "respondent"))
+        return (order_like(single) if ok_single else None, single)
 
     best: Optional[Dict[str, Any]] = None
     for k, pivot_issue in enumerate(order):
@@ -2451,7 +2518,7 @@ def _nash_on_box(
             if best is None or n_val > best["n"] + _EPS:
                 best = {"k": k, "t": t, "n": n_val}
     if best is None:
-        return None
+        return (None, None)
 
     base_pkg: Dict[str, float] = {}
     for j, issue in enumerate(order):
@@ -2483,7 +2550,7 @@ def _nash_on_box(
             pkg: Optional[Dict[str, float]] = {**base_pkg, pid: snapped}
         else:
             s_share = min(float(box[pid]["hi"]), max(float(box[pid]["lo"]), _claimant_share(pivot, float(snapped))))
-            pkg = _nash_on_box(
+            pkg, _ = _nash_on_box_primary(
                 issues,
                 wc,
                 wr,
@@ -2508,7 +2575,254 @@ def _nash_on_box(
         better_parity = tied_nash and abs(dist - chosen["dist"]) <= _EPS and even_idx and not chosen["evenIdx"]
         if chosen is None or better_nash or better_dist or better_parity:
             chosen = {"pkg": pkg, "n": n_val, "dist": dist, "evenIdx": even_idx}
-    return None if chosen is None else order_like(chosen["pkg"])
+
+    def same_ratio_as_pivot(issue: Mapping[str, Any]) -> bool:
+        iid = str(issue["id"])
+        wci, wri = float(wc[iid]), float(wr[iid])
+        wcp, wrp = float(wc[pid]), float(wr[pid])
+        if wri <= _EPS and wrp <= _EPS:
+            return True
+        return abs(wci * wrp - wcp * wri) <= _EPS * max(1.0, wci + wri, wcp + wrp)
+
+    tied_group = [ij for ij in order if same_ratio_as_pivot(ij)]
+    if len(tied_group) > 1:
+        a_group = 0.0
+        uc_in_group = 0.0
+        for j, ij in enumerate(order):
+            if not same_ratio_as_pivot(ij):
+                continue
+            iid = str(ij["id"])
+            delta = float(box[iid]["hi"]) - float(box[iid]["lo"])
+            term = float(wc[iid]) * delta
+            a_group += term
+            if j < best["k"]:
+                uc_in_group += term
+            elif j == best["k"]:
+                uc_in_group += term * float(best["t"])
+        t_group = min(1.0, max(0.0, uc_in_group / a_group)) if a_group > _EPS else 0.5
+        balanced: Dict[str, float] = dict(base_pkg)
+        for ij in tied_group:
+            iid = str(ij["id"])
+            iv = box[iid]
+            target_val = _value_for_share(ij, float(iv["lo"]) + (float(iv["hi"]) - float(iv["lo"])) * t_group)
+            balanced[iid] = min(iv["maxVal"], max(iv["minVal"], _snap(ij, float(target_val), "nearest")))
+        uc_bal = _utility(issues, wc, balanced, "claimant")
+        ur_bal = _utility(issues, wr, balanced, "respondent")
+        if feasible(uc_bal, ur_bal):
+            n_bal = nash(uc_bal, ur_bal)
+
+            def group_dispersion(pkg_arg: Mapping[str, float]) -> float:
+                total_disp = 0.0
+                for ij in tied_group:
+                    iid = str(ij["id"])
+                    iv = box[iid]
+                    span = float(iv["hi"]) - float(iv["lo"])
+                    if span <= _EPS:
+                        continue
+                    total_disp += abs((_claimant_share(ij, float(pkg_arg[iid])) - float(iv["lo"])) / span - t_group)
+                return total_disp
+
+            if (
+                chosen is None
+                or n_bal > chosen["n"] + _EPS
+                or (abs(n_bal - chosen["n"]) <= _EPS and group_dispersion(balanced) < group_dispersion(chosen["pkg"]) - _EPS)
+            ):
+                chosen = {"pkg": balanced, "n": n_bal, "dist": 0.0, "evenIdx": True}
+
+    return (None if chosen is None else order_like(chosen["pkg"]), base_pkg)
+
+
+def _nash_fallback_on_box(
+    issues: Sequence[Mapping[str, Any]],
+    wc: Mapping[str, float],
+    wr: Mapping[str, float],
+    rc: float,
+    rr: float,
+    split: float,
+    box: Mapping[str, Mapping[str, float]],
+    continuous_base: Optional[Mapping[str, float]],
+    extra_candidates: Optional[Sequence[Mapping[str, float]]] = None,
+) -> Optional[Dict[str, float]]:
+    def nash(uc: float, ur: float) -> float:
+        return (max(0.0, uc - rc) ** split) * (max(0.0, ur - rr) ** (1.0 - split))
+
+    def feasible(uc: float, ur: float) -> bool:
+        return uc >= rc - _EPS and ur >= rr - _EPS
+
+    def order_like(pkg: Mapping[str, float]) -> Dict[str, float]:
+        out: Dict[str, float] = {}
+        for i in issues:
+            val = pkg[str(i["id"])]
+            out[str(i["id"])] = int(val) if _is_exact_int_number(val) else float(val)
+        return out
+
+    candidates: List[Dict[str, float]] = []
+    for extra in extra_candidates or ():
+        proj: Dict[str, float] = {}
+        upgraded: Dict[str, float] = {}
+        for issue in issues:
+            iid = str(issue["id"])
+            iv = box[iid]
+            p_val = min(iv["maxVal"], max(iv["minVal"], _snap(issue, float(extra[iid]), "nearest")))
+            proj[iid] = p_val
+            if float(wr[iid]) <= _EPS and float(wc[iid]) > _EPS:
+                upgraded[iid] = iv["maxVal"] if issue["claimantPrefers"] == "higher" else iv["minVal"]
+            elif float(wc[iid]) <= _EPS and float(wr[iid]) > _EPS:
+                upgraded[iid] = iv["minVal"] if issue["claimantPrefers"] == "higher" else iv["maxVal"]
+            else:
+                upgraded[iid] = p_val
+        candidates.append(proj)
+        candidates.append(upgraded)
+
+    if continuous_base is not None:
+        per_issue_vals: List[List[float]] = []
+        for issue in issues:
+            iid = str(issue["id"])
+            iv = box[iid]
+            center = min(iv["maxVal"], max(iv["minVal"], _snap(issue, float(continuous_base[iid]), "nearest")))
+            vals: List[float] = []
+            for delta in (-1, 0, 1):
+                s = _snap(issue, float(center) + delta * float(issue["step"]), "nearest")
+                if float(s) >= float(iv["minVal"]) - _EPS and float(s) <= float(iv["maxVal"]) + _EPS:
+                    if not any(abs(float(x) - float(s)) <= _EPS for x in vals):
+                        vals.append(s)
+            per_issue_vals.append(vals if vals else [iv["minVal"]])
+
+        idx = [0] * len(per_issue_vals)
+        while True:
+            pkg: Dict[str, float] = {}
+            for j, issue in enumerate(issues):
+                pkg[str(issue["id"])] = per_issue_vals[j][idx[j]]
+            candidates.append(pkg)
+            pos = 0
+            while pos < len(idx):
+                idx[pos] += 1
+                if idx[pos] < len(per_issue_vals[pos]):
+                    break
+                idx[pos] = 0
+                pos += 1
+            if pos == len(idx):
+                break
+
+        base_snapped: Dict[str, float] = {}
+        for issue in issues:
+            iid = str(issue["id"])
+            iv = box[iid]
+            base_snapped[iid] = min(iv["maxVal"], max(iv["minVal"], _snap(issue, float(continuous_base[iid]), "nearest")))
+
+        per_issue_wide: List[List[float]] = []
+        for issue in issues:
+            iid = str(issue["id"])
+            iv = box[iid]
+            c_val = float(base_snapped[iid])
+            wide_vals: List[float] = []
+            for delta in (-3, -2, -1, 1, 2, 3):
+                s = _snap(issue, c_val + delta * float(issue["step"]), "nearest")
+                if float(s) >= float(iv["minVal"]) - _EPS and float(s) <= float(iv["maxVal"]) + _EPS:
+                    if not any(abs(float(x) - float(s)) <= _EPS for x in wide_vals):
+                        wide_vals.append(s)
+            per_issue_wide.append(wide_vals)
+
+        for a_idx in range(len(issues)):
+            aid = str(issues[a_idx]["id"])
+            for va in per_issue_wide[a_idx]:
+                candidates.append({**base_snapped, aid: va})
+                for b_idx in range(a_idx + 1, len(issues)):
+                    bid = str(issues[b_idx]["id"])
+                    for vb in per_issue_wide[b_idx]:
+                        candidates.append({**base_snapped, aid: va, bid: vb})
+
+    seed_count = len(candidates)
+    for idx_seed in range(seed_count):
+        start = candidates[idx_seed]
+        uc0 = _utility(issues, wc, start, "claimant")
+        ur0 = _utility(issues, wr, start, "respondent")
+        if (uc0 < rc - _EPS) == (ur0 < rr - _EPS):
+            continue
+        short_party = "claimant" if uc0 < rc - _EPS else "respondent"
+        w_short = wc if short_party == "claimant" else wr
+        w_other = wr if short_party == "claimant" else wc
+        deficit = (rc - uc0) if short_party == "claimant" else (rr - ur0)
+        slack_other = (ur0 - rr) if short_party == "claimant" else (uc0 - rc)
+        repair_order = _sort_issues_by_ratio([i for i in issues if float(w_short[str(i["id"])]) > _EPS], w_short, w_other)
+        repaired = dict(start)
+        for issue in repair_order:
+            if deficit <= _EPS:
+                break
+            iid = str(issue["id"])
+            iv = box[iid]
+            st = float(issue["step"])
+            rng_i = _issue_range(issue)
+            short_prefers_higher = (short_party == "claimant" and issue["claimantPrefers"] == "higher") or (
+                short_party == "respondent" and issue["claimantPrefers"] == "lower"
+            )
+            cur = float(repaired[iid])
+            avail_steps = _js_round(((float(iv["maxVal"]) - cur) if short_prefers_higher else (cur - float(iv["minVal"]))) / st)
+            if avail_steps <= 0:
+                continue
+            gain_per_step = (float(w_short[iid]) * st) / rng_i
+            cost_per_step = (float(w_other[iid]) * st) / rng_i
+            max_affordable = avail_steps if cost_per_step <= _EPS else math.floor((slack_other + _EPS) / cost_per_step)
+            if max_affordable <= 0:
+                continue
+            needed_steps = math.ceil((deficit - _EPS) / gain_per_step)
+            steps = min(avail_steps, max_affordable, max(0, needed_steps))
+            if steps <= 0:
+                continue
+            repaired[iid] = _snap(issue, cur + (1.0 if short_prefers_higher else -1.0) * steps * st, "nearest")
+            deficit -= steps * gain_per_step
+            slack_other -= steps * cost_per_step
+        candidates.append(repaired)
+
+    def norm_dist(pkg: Mapping[str, float]) -> float:
+        if continuous_base is None:
+            return 0.0
+        return sum(abs(float(pkg[str(i["id"])]) - float(continuous_base[str(i["id"])])) / _issue_range(i) for i in issues)
+
+    def lex_better(a: Mapping[str, float], b: Mapping[str, float]) -> bool:
+        for issue in issues:
+            iid = str(issue["id"])
+            va = float(a[iid])
+            vb = float(b[iid])
+            if abs(va - vb) <= _EPS:
+                continue
+            even_a = (abs(_js_round((va - float(issue["min"])) / float(issue["step"]))) % 2) == 0
+            even_b = (abs(_js_round((vb - float(issue["min"])) / float(issue["step"]))) % 2) == 0
+            if even_a != even_b:
+                return even_a
+            return va < vb
+        return False
+
+    best: Optional[Dict[str, Any]] = None
+    for pkg in candidates:
+        uc = _utility(issues, wc, pkg, "claimant")
+        ur = _utility(issues, wr, pkg, "respondent")
+        if not feasible(uc, ur):
+            continue
+        n_val = nash(uc, ur)
+        u_sum = uc + ur
+        dist = norm_dist(pkg)
+        if best is None:
+            best = {"pkg": pkg, "n": n_val, "uSum": u_sum, "dist": dist}
+            continue
+        if n_val > best["n"] + _EPS:
+            best = {"pkg": pkg, "n": n_val, "uSum": u_sum, "dist": dist}
+            continue
+        if abs(n_val - best["n"]) > _EPS:
+            continue
+        if u_sum > best["uSum"] + _EPS:
+            best = {"pkg": pkg, "n": n_val, "uSum": u_sum, "dist": dist}
+            continue
+        if abs(u_sum - best["uSum"]) > _EPS:
+            continue
+        if dist < best["dist"] - _EPS:
+            best = {"pkg": pkg, "n": n_val, "uSum": u_sum, "dist": dist}
+            continue
+        if abs(dist - best["dist"]) > _EPS:
+            continue
+        if lex_better(pkg, best["pkg"]):
+            best = {"pkg": pkg, "n": n_val, "uSum": u_sum, "dist": dist}
+    return None if best is None else order_like(best["pkg"])
 
 
 def _nash_proposal(issues: Sequence[Mapping[str, Any]], privates: Mapping[str, Mapping[str, Any]], split: float = 0.5) -> Optional[Dict[str, float]]:
@@ -2521,7 +2835,100 @@ def _nash_proposal(issues: Sequence[Mapping[str, Any]], privates: Mapping[str, M
     wr = privates["respondent"]["weights"]
     rc = _utility(issues, wc, privates["claimant"]["walkaway"], "claimant")
     rr = _utility(issues, wr, privates["respondent"]["walkaway"], "respondent")
-    return _nash_on_box(issues, wc, wr, rc, rr, split, joint)
+    return _nash_on_box(
+        issues,
+        wc,
+        wr,
+        rc,
+        rr,
+        split,
+        joint,
+        [privates["claimant"]["walkaway"], privates["respondent"]["walkaway"]],
+    )
+
+
+def _effective_determination_limits(issues: Sequence[Mapping[str, Any]], mandate: Mapping[str, Any]) -> Dict[str, Dict[str, float]]:
+    bounds = mandate.get("bounds") if isinstance(mandate.get("bounds"), Mapping) else {}
+    det_bounds = mandate.get("determinationBounds") if isinstance(mandate.get("determinationBounds"), Mapping) else {}
+    out: Dict[str, Dict[str, float]] = {}
+    for issue in issues:
+        iid = str(issue["id"])
+        b = det_bounds.get(iid) if iid in det_bounds else bounds.get(iid)
+        out[iid] = {"min": float(b["min"]), "max": float(b["max"])} if isinstance(b, Mapping) else {"min": float(issue["min"]), "max": float(issue["max"])}
+    return out
+
+
+def _require_mandate_covers(mandate: Any, issues: Sequence[Mapping[str, Any]]) -> None:
+    if not isinstance(mandate, Mapping) or isinstance(mandate, (list, tuple)) or not isinstance(mandate.get("bounds"), Mapping):
+        raise ValueError("mandate.bounds must be an object")
+    bounds = mandate["bounds"]
+    det_bounds = mandate.get("determinationBounds")
+    if det_bounds is not None and (not isinstance(det_bounds, Mapping) or isinstance(det_bounds, (list, tuple))):
+        raise ValueError("mandate.determinationBounds must be an object")
+    for issue in issues:
+        iid = str(issue["id"])
+        b = bounds.get(iid)
+        if not isinstance(b, Mapping) or _unknown_key_in(b, _LIMIT_BOUND_KEYS) is not None:
+            raise ValueError(f"mandate has no valid bounds for issue {iid}")
+        b_min, b_max = b.get("min"), b.get("max")
+        if (
+            isinstance(b_min, bool)
+            or isinstance(b_max, bool)
+            or not isinstance(b_min, (int, float))
+            or not isinstance(b_max, (int, float))
+            or not math.isfinite(b_min)
+            or not math.isfinite(b_max)
+            or float(b_min) > float(b_max)
+            or _snap_bounds_inward(issue, float(b_min), float(b_max)) is None
+        ):
+            raise ValueError(f"mandate bounds for {iid} cover no on-grid value")
+        if isinstance(det_bounds, Mapping) and iid in det_bounds:
+            db = det_bounds[iid]
+            if not isinstance(db, Mapping) or _unknown_key_in(db, _LIMIT_BOUND_KEYS) is not None:
+                raise ValueError(f"mandate determinationBounds for {iid} are invalid")
+            db_min, db_max = db.get("min"), db.get("max")
+            if (
+                isinstance(db_min, bool)
+                or isinstance(db_max, bool)
+                or not isinstance(db_min, (int, float))
+                or not isinstance(db_max, (int, float))
+                or not math.isfinite(db_min)
+                or not math.isfinite(db_max)
+                or float(db_min) > float(db_max)
+                or _snap_bounds_inward(issue, float(db_min), float(db_max)) is None
+            ):
+                raise ValueError(f"mandate determinationBounds for {iid} cover no on-grid value")
+
+
+def _determination_reference_terms(
+    issues: Sequence[Mapping[str, Any]],
+    privates: Mapping[str, Mapping[str, Any]],
+    mandates: Optional[Mapping[str, Mapping[str, Any]]] = None,
+) -> Optional[Dict[str, float]]:
+    if mandates is not None:
+        box_d = _intersect_share_boxes(
+            issues,
+            _share_box_from_limits(issues, _effective_determination_limits(issues, mandates["claimant"])),
+            _share_box_from_limits(issues, _effective_determination_limits(issues, mandates["respondent"])),
+        )
+    else:
+        box_d = _full_share_box(issues)
+    if box_d is None:
+        return None
+    wc = privates["claimant"]["weights"]
+    wr = privates["respondent"]["weights"]
+    uc_floor = sum(float(wc[str(i["id"])]) * float(box_d[str(i["id"])]["lo"]) for i in issues)
+    ur_floor = sum(float(wr[str(i["id"])]) * (1.0 - float(box_d[str(i["id"])]["hi"])) for i in issues)
+    nash = _nash_on_box(issues, wc, wr, uc_floor, ur_floor, 0.5, box_d)
+    if nash is not None:
+        return nash
+    mid: Dict[str, float] = {}
+    for issue in issues:
+        iid = str(issue["id"])
+        iv = box_d[iid]
+        val = min(iv["maxVal"], max(iv["minVal"], _snap(issue, (float(iv["minVal"]) + float(iv["maxVal"])) / 2.0, "nearest")))
+        mid[iid] = int(val) if _is_exact_int_number(val) else float(val)
+    return mid
 
 
 def _present_proposal(issues: Sequence[Mapping[str, Any]], basis: Mapping[str, Mapping[str, Any]], split: float) -> Dict[str, Any]:
@@ -2641,7 +3048,7 @@ def _validate_private_inputs(issues: Sequence[Mapping[str, Any]], priv: Any) -> 
                 raise ValueError(f"private.limits.{lid} bounds are invalid")
             if float(l_min) < float(issue["min"]) - _EPS or float(l_max) > float(issue["max"]) + _EPS:
                 raise ValueError(f"private.limits.{lid} lies outside issue range")
-            if _snap(issue, float(l_min), "ceil") > _snap(issue, float(l_max), "floor") + _EPS:
+            if _snap_bounds_inward(issue, float(l_min), float(l_max)) is None:
                 raise ValueError(f"private.limits.{lid} contains no on-grid value")
             wv = float(walkaway[str(lid)])
             if wv < float(l_min) - _EPS or wv > float(l_max) + _EPS:
@@ -2728,12 +3135,25 @@ def verify_proposal_opening(opening: Mapping[str, Any]) -> Dict[str, Any]:
             if checked == 0:
                 return {"ok": False, "reason": "observedProposals entry must include at least one party view"}
 
-        expected_ref = _nash_proposal(issues, privates, 0.5) or _midpoint_package(
-            issues, privates["claimant"]["walkaway"], privates["respondent"]["walkaway"]
-        )
+        mandates_raw = opening.get("mandates")
+        if mandates_raw is not None:
+            if not isinstance(mandates_raw, Mapping) or isinstance(mandates_raw, (list, tuple)):
+                return {"ok": False, "reason": "mandates must be an object mapping claimant and respondent"}
+            for party in ("claimant", "respondent"):
+                m = mandates_raw.get(party)
+                if not isinstance(m, Mapping) or isinstance(m, (list, tuple)):
+                    return {"ok": False, "reason": f"missing mandate for {party}"}
+                _require_mandate_covers(m, issues)
+
+        expected_ref = _determination_reference_terms(issues, privates, mandates_raw)
         obs_ref = opening.get("observedDeterminationReference")
-        if obs_ref is not None and canonical_json(obs_ref) != canonical_json(expected_ref):
-            return {"ok": False, "reason": "determination reference does not match deterministic declaredReferenceTerms"}
+        if obs_ref is not None:
+            if mandates_raw is None:
+                return {"ok": False, "reason": "mandates required to verify observedDeterminationReference"}
+            if expected_ref is None:
+                return {"ok": False, "reason": "joint determination bounds are empty; no determination reference exists"}
+            if canonical_json(obs_ref) != canonical_json(expected_ref):
+                return {"ok": False, "reason": "determination reference does not match deterministic determinationReferenceTerms"}
 
         return {
             "ok": True,

@@ -121,7 +121,13 @@ describe("Nash proposal (single negotiating text)", () => {
     const presented = presentProposal(issues, privates, 0.5);
     assert.equal(presented.settles, true);
     assert.deepEqual(presented.views.claimant, { i1: 50, i2: 30 });
-    assert.deepEqual(declaredReferenceTerms(issues, privates), { i1: 50, i2: 30 });
+    assert.deepEqual(
+      declaredReferenceTerms(issues, privates, {
+        claimant: { id: "mc", principalId: "pc", agentId: "ac", bounds: { i1: { min: 50, max: 100 }, i2: { min: 20, max: 100 } }, expiresAt: 1e13 },
+        respondent: { id: "mr", principalId: "pr", agentId: "ar", bounds: { i1: { min: 0, max: 50 }, i2: { min: 0, max: 40 } }, expiresAt: 1e13 },
+      }),
+      { i1: 50, i2: 30 },
+    );
   });
 
   it("breaks exact half-step Nash rounding ties toward the even grid index without directional bias (FS-M4)", () => {

@@ -118,6 +118,8 @@ describe("2026-11-11 production-readiness: @agent-mediate/protocol", () => {
       "https://[::1]/",
       "https://user:pass@example.com/",
       "https://example.com.:8443/",
+      "https://example.com:0",
+      "http://example.com:0/",
       "ftp://example.com/",
       "https://example.com/?q=1",
     ]) {

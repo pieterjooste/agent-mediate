@@ -39,12 +39,16 @@ const issue = (id: string, overrides: Partial<Issue> = {}): Issue => ({
 });
 
 describe("RULES_VERSION 1.4.0 mechanism hardening (H-09, H-10, M-10)", () => {
-  it("pins 1.4.0 RULES_HASH and preserves historical 1.3.0 hash", () => {
-    assert.equal(RULES_VERSION, "1.4.0");
-    assert.equal(RULES_HASH, "10b48aa0d8a4a71808f5550f951ad128aa0af44b775b2c88c73ddb1dd1cee173");
+  it("pins 1.5.0 RULES_HASH and preserves historical 1.3.0 and 1.4.0 hashes", () => {
+    assert.equal(RULES_VERSION, "1.5.0");
+    assert.equal(RULES_HASH, "d3d37841145623dc215cbfff36e18916d92e0c8d0fb40c69d233a66cc105cff5");
     assert.equal(
       HISTORICAL_RULES_HASHES["1.3.0"],
       "8d7e67e1145097e3ce20d8828e451db20453d864782c91ccb08be2e9e613cdc4",
+    );
+    assert.equal(
+      HISTORICAL_RULES_HASHES["1.4.0"],
+      "10b48aa0d8a4a71808f5550f951ad128aa0af44b775b2c88c73ddb1dd1cee173",
     );
   });
 

@@ -13,15 +13,32 @@
  */
 import { canonicalJson, RULES_VERSION, sha256Hex } from "./canonical.ts";
 import {
-  declaredReferenceTerms,
+  determinationReferenceTerms,
   presentProposal,
   proposalSplitFromKey,
   proposalSplitFromSalt,
   SPLIT_MAX,
   SPLIT_MIN,
 } from "./mechanism.ts";
-import { PARTIES, type Issue, type Outcome, type Package, type Party, type PrivateInputs, type Status } from "./types.ts";
-import { CONFIG_LIMITS, DEFAULT_CONFIG, MAX_ISSUES, MAX_MANDATE_UPDATES, validateIssues, validatePrivate } from "./validation.ts";
+import { PARTIES, type Issue, type Mandate, type Outcome, type Package, type Party, type PrivateInputs, type Status } from "./types.ts";
+import {
+  CONFIG_LIMITS,
+  DEFAULT_CONFIG,
+  MAX_ADOPTED_SUGGESTIONS,
+  MAX_EXECUTION_PROOFS_PER_OBLIGOR,
+  MAX_FRACTIONAL_ISSUE_MAGNITUDE,
+  MAX_GRID_POINTS,
+  MAX_ISSUES,
+  MAX_ISSUE_MAGNITUDE,
+  MAX_MANDATE_UPDATES,
+  MAX_OUTAGE_EXTENSION_MS,
+  MIN_EXECUTION_CONTEST_WINDOW_MS,
+  MIN_EXECUTION_CURE_WINDOW_MS,
+  MIN_ISSUE_STEP,
+  requireMandateCovers,
+  validateIssues,
+  validatePrivate,
+} from "./validation.ts";
 
 // ---------------------------------------------------------------------------
 // DISC-11: Canonical Mechanism Specification & RULES_HASH
@@ -43,22 +60,33 @@ export const MECHANISM_SPEC = deepFreeze({
   canonicalization: "RFC 8785 (JCS) + SHA-256",
   grid: {
     maxIssues: MAX_ISSUES,
-    stepAlignment: "exact_integer_and_ulp_scaled_fractional_grid_H10",
+    maxGridPoints: MAX_GRID_POINTS,
+    maxIntegerMagnitude: MAX_ISSUE_MAGNITUDE,
+    maxFractionalMagnitude: MAX_FRACTIONAL_ISSUE_MAGNITUDE,
+    minStep: MIN_ISSUE_STEP,
+    maxFractionalDecimals: 6,
+    stepAlignment: "exact_bigint_integer_and_step_scaled_ulp_grid_MPC_02",
     monotonicity: "per_issue_no_retraction",
+  },
+  bargaining: {
+    timeoutOnMissingFirstOffer: true,
+    timeoutAfterMissedRounds: 2,
+    nextRoundRequiresFullRoundTimeoutWindow: true,
   },
   crossingSettlement: {
     method: "OVERLAP_MIDPOINT",
-    clamping: "mandate_box_minimal_utility_compensation_MECH_6",
+    clamping: "midpoint_own_offer_floor_half_step_first_and_mandate_box_nash_MPC_01",
   },
   platformProposal: {
     fromRoundDefault: DEFAULT_CONFIG.proposalFromRound,
+    defaultBasis: DEFAULT_CONFIG.proposalBasis,
     alwaysPresented: true,
     splitRange: [SPLIT_MIN, SPLIT_MAX],
     splitKeyDomain: "agent-mediate/proposal-key/v1",
     splitHmacDomain: "agent-mediate/proposal-split/v1",
     keyCommitDomain: "agent-mediate/proposal-key-commit/v1",
     declaredCommitDomain: "agent-mediate/declared-input-commit/v1",
-    objective: "asymmetric_nash_product_within_declared_limits_MECH_7",
+    objective: "asymmetric_nash_with_projected_walkaway_and_step_neighbourhood_fallback_MPC_04",
     noZoneBehavior: "non_settling_reflected_stand_in_within_viewer_box_H09",
   },
   postSettlementImprovement: {
@@ -76,12 +104,18 @@ export const MECHANISM_SPEC = deepFreeze({
   finalOfferDetermination: {
     contractualNotArbitration: true,
     consentSource: "principal_signed_mandate_determinationConsent_MECH_1",
-    reference: "round1_declared_symmetric_nash_or_walkaway_midpoint_MECH_8",
+    requiresMandateHorizonPastDeadline: true,
+    emptyJointBoundsSkipsToUnresolved: "DETERMINATION_FAILED_N6",
+    reference: "frozen_at_open_symmetric_nash_on_joint_determination_bounds_box_floor_MPC_03",
+    finalOfferMonotonicity: "no_retraction_from_last_bargaining_offer",
+    eligibleRunnerUpWinsWhenCloserExceedsMandate: true,
     distance: "mean_declared_weight_normalised_L1_MECH_8",
     tieBreakDomain: "arbitration-tiebreak",
+    tieBreakDerivation: "sha256_first_hex_nibble_even_claimant_odd_respondent",
   },
   issueNegotiation: {
     adoptSuggestedOnReject: true,
+    maxAdoptedSuggestionsPerReject: MAX_ADOPTED_SUGGESTIONS,
     rejectRequiresIssuesHash: true,
     maxProposals: DEFAULT_CONFIG.maxIssueProposals,
   },
@@ -93,16 +127,22 @@ export const MECHANISM_SPEC = deepFreeze({
     preservesFrozenRound1Private: true,
   },
   outageGrace: {
+    maxOutageExtensionMs: MAX_OUTAGE_EXTENSION_MS,
     mandateExpiryGuard: "recheck_both_mandates_at_confirm_and_before_timeout_M10",
   },
   execution: {
     zeroObligationImmediateHonored: true,
-    uncontestedProofAtDeadline: "HONORED_MECH_2",
+    minContestWindowMs: MIN_EXECUTION_CONTEST_WINDOW_MS,
+    minCureWindowMs: MIN_EXECUTION_CURE_WINDOW_MS,
+    maxProofsPerObligor: MAX_EXECUTION_PROOFS_PER_OBLIGOR,
+    replacementProofRequiresActiveContest: true,
+    uncontestedProofAtDeadline: "HONORED_including_uncontested_replacement_proof_MECH_2_N2",
     contestedOrMissingProofAtDeadline: "BREACH_REPORTED",
   },
   defaults: {
     maxRounds: DEFAULT_CONFIG.maxRounds,
     maxIssueProposals: DEFAULT_CONFIG.maxIssueProposals,
+    proposalBasis: DEFAULT_CONFIG.proposalBasis,
     feeMode: DEFAULT_CONFIG.feeMode,
     windowsMs: {
       joinTimeoutMs: DEFAULT_CONFIG.joinTimeoutMs,
@@ -113,6 +153,13 @@ export const MECHANISM_SPEC = deepFreeze({
       executionTimeoutMs: DEFAULT_CONFIG.executionTimeoutMs,
     },
   },
+  configLimits: {
+    maxRounds: { min: 3, max: 8 },
+    stallThreshold: { min: 0, max: 0.05 },
+    stallWindow: { min: 2, max: 5 },
+    proposalFromRound: { min: 2, max: 99 },
+    maxIssueProposals: { min: 1, max: 5 },
+  },
   windowLimitsMs: structuredClone(CONFIG_LIMITS),
 } as const);
 
@@ -122,6 +169,7 @@ export const RULES_HASH: string = sha256Hex(canonicalJson(MECHANISM_SPEC));
 /** Canonical historical `RULES_HASH` map for prior published rules versions (graceful clause & verifier continuity). */
 export const HISTORICAL_RULES_HASHES: Readonly<Record<string, string>> = Object.freeze({
   "1.3.0": "8d7e67e1145097e3ce20d8828e451db20453d864782c91ccb08be2e9e613cdc4",
+  "1.4.0": "10b48aa0d8a4a71808f5550f951ad128aa0af44b775b2c88c73ddb1dd1cee173",
 });
 
 // ---------------------------------------------------------------------------
@@ -192,9 +240,11 @@ export interface ProposalAuditOpening {
   proposalKeyOrSalt: string;
   proposalKeyCommitment: string;
   declared: Record<Party, { private: PrivateInputs; partySalt: string; commitment: string }>;
+  /** Both parties' mandates active when `DETERMINATION_OPENED` fired (`MPC-03`); required when verifying `observedDeterminationReference`. */
+  mandates?: Record<Party, Mandate>;
   /** Observed per-party round proposals (e.g. from `PROPOSAL_PRESENTED`) to verify. */
   observedProposals?: Array<{ round: number; views: Partial<Record<Party, Package>> }>;
-  /** Optional binding final-offer determination reference to verify (MECH-8). */
+  /** Optional binding final-offer determination reference to verify (`MPC-03`). */
   observedDeterminationReference?: Package | null;
 }
 
@@ -203,7 +253,7 @@ export type VerifiedProposalOpening =
       ok: true;
       alpha: number;
       expectedProposal: { views: Record<Party, Package>; settles: boolean };
-      expectedDeterminationReference: Package;
+      expectedDeterminationReference: Package | null;
     }
   | { ok: false; reason: string };
 
@@ -311,10 +361,28 @@ export function verifyProposalOpening(opening: ProposalAuditOpening): VerifiedPr
         return { ok: false, reason: "observedProposals entry must include at least one party view" };
       }
     }
-    const expectedDeterminationReference = declaredReferenceTerms(opening.issues, privates);
+    if (opening.mandates !== undefined) {
+      if (!opening.mandates || typeof opening.mandates !== "object" || Array.isArray(opening.mandates)) {
+        return { ok: false, reason: "mandates must be an object mapping claimant and respondent" };
+      }
+      for (const p of PARTIES) {
+        const m = opening.mandates[p];
+        if (!m || typeof m !== "object" || Array.isArray(m)) {
+          return { ok: false, reason: `missing mandate for ${p}` };
+        }
+        requireMandateCovers(m, opening.issues);
+      }
+    }
+    const expectedDeterminationReference = determinationReferenceTerms(opening.issues, privates, opening.mandates);
     if (opening.observedDeterminationReference !== undefined && opening.observedDeterminationReference !== null) {
+      if (opening.mandates === undefined) {
+        return { ok: false, reason: "mandates required to verify observedDeterminationReference" };
+      }
+      if (expectedDeterminationReference === null) {
+        return { ok: false, reason: "joint determination bounds are empty; no determination reference exists" };
+      }
       if (canonicalJson(opening.observedDeterminationReference) !== canonicalJson(expectedDeterminationReference)) {
-        return { ok: false, reason: "determination reference does not match deterministic declaredReferenceTerms" };
+        return { ok: false, reason: "determination reference does not match deterministic determinationReferenceTerms" };
       }
     }
     return { ok: true, alpha, expectedProposal, expectedDeterminationReference };
@@ -470,7 +538,7 @@ export function verifyCheckpointInclusion(
   leaf: CheckpointLeafInput,
   proof: MerkleInclusionProof,
   expectedMerkleRoot: string,
-  opts?: { expectedTotalLeaves?: number },
+  opts: { expectedTotalLeaves: number },
 ): boolean {
   try {
     if (!leaf || typeof leaf !== "object" || !proof || typeof proof !== "object") return false;
@@ -482,10 +550,14 @@ export function verifyCheckpointInclusion(
     }
     if (typeof expectedMerkleRoot !== "string" || !/^[a-f0-9]{64}$/.test(expectedMerkleRoot)) return false;
     if (!Number.isSafeInteger(proof.totalLeaves) || proof.totalLeaves < 1) return false;
-    if (opts?.expectedTotalLeaves !== undefined) {
-      if (!Number.isSafeInteger(opts.expectedTotalLeaves) || proof.totalLeaves !== opts.expectedTotalLeaves) {
-        return false;
-      }
+    if (
+      !opts ||
+      typeof opts !== "object" ||
+      !Number.isSafeInteger(opts.expectedTotalLeaves) ||
+      opts.expectedTotalLeaves < 1 ||
+      proof.totalLeaves !== opts.expectedTotalLeaves
+    ) {
+      return false;
     }
     if (!Number.isSafeInteger(proof.leafIndex) || proof.leafIndex < 0 || proof.leafIndex >= proof.totalLeaves) return false;
     const expectedSides = expectedMerkleSides(proof.totalLeaves, proof.leafIndex);

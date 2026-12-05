@@ -107,10 +107,9 @@ describe("CR-CORE-M1: best-effort proposal search (D125, documented limitation)"
     const rr = utility(issues, privates.respondent.weights, privates.respondent.walkaway, "respondent");
     assert.ok(utility(issues, privates.claimant.weights, { a: 51, b: 50 }, "claimant") > rc);
     assert.ok(utility(issues, privates.respondent.weights, { a: 51, b: 50 }, "respondent") > rr);
-    // ... but the RULES_VERSION 1.1.0 search does not visit it. Changing this result changes RULES_HASH outputs:
-    // only do so together with a RULES_VERSION bump (planned exact search, 1.2.0).
-    for (const split of [0.3, 0.5, 0.7]) assert.equal(nashProposal(issues, privates, split), null);
-    assert.equal(presentProposal(issues, privates, 0.5).settles, false);
+    // Upgraded in RULES_VERSION 1.5.0 (MPC-04): primary pivot fallback evaluates projected walkaways + {-1,0,+1} step neighbourhood.
+    for (const split of [0.3, 0.5, 0.7]) assert.deepEqual(nashProposal(issues, privates, split), { a: 62, b: 25 });
+    assert.equal(presentProposal(issues, privates, 0.5).settles, true);
   });
 });
 

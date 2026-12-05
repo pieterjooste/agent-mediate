@@ -133,7 +133,7 @@ function snapIdxTolerance(issue: Issue, v: number, idx: number): number {
   const ulpIdx =
     (16 * Number.EPSILON * (Math.abs(v) + Math.abs(issue.min) + range(issue))) / issue.step +
     8 * Number.EPSILON * Math.max(1, Math.abs(idx));
-  const base = Number.isInteger(issue.min) && Number.isInteger(issue.step) ? EPS : Math.max(EPS, EPS / issue.step);
+  const base = EPS / issue.step;
   return Math.min(0.25, base + ulpIdx);
 }
 
@@ -142,12 +142,29 @@ export function snap(issue: Issue, v: number, mode: "floor" | "ceil" | "nearest"
   if (
     Number.isInteger(issue.min) &&
     Number.isInteger(issue.step) &&
-    Number.isSafeInteger(v) &&
-    v >= issue.min &&
-    v <= issue.max &&
-    (v - issue.min) % issue.step === 0
+    Number.isSafeInteger(issue.max) &&
+    Number.isFinite(v) &&
+    Math.abs(v) <= MAX_SAFE_HALF_INPUT &&
+    Number.isSafeInteger(v * 2)
   ) {
-    return v === 0 ? 0 : v;
+    const v2 = BigInt(Math.round(v * 2));
+    const minB = BigInt(issue.min);
+    const maxB = BigInt(issue.max);
+    const stepB = BigInt(issue.step);
+    const min2 = minB * 2n;
+    const max2 = maxB * 2n;
+    if (v2 <= min2) return issue.min === 0 ? 0 : issue.min;
+    if (v2 >= max2) return issue.max === 0 ? 0 : issue.max;
+    const step2 = stepB * 2n;
+    const diff2 = v2 - min2;
+    const q = diff2 / step2;
+    const rem2 = diff2 % step2;
+    let idxB: bigint;
+    if (mode === "floor") idxB = q;
+    else if (mode === "ceil") idxB = rem2 === 0n ? q : q + 1n;
+    else idxB = rem2 < stepB ? q : rem2 > stepB ? q + 1n : q % 2n === 0n ? q : q + 1n;
+    const r = Number(minB + idxB * stepB);
+    return r === 0 ? 0 : r;
   }
   const idx = gridIndex(issue, v);
   const tol = snapIdxTolerance(issue, v, idx);
@@ -168,6 +185,8 @@ export function snap(issue: Issue, v: number, mode: "floor" | "ceil" | "nearest"
   }
   return clean(issue.min + i * issue.step);
 }
+
+const MAX_SAFE_HALF_INPUT = Math.floor(Number.MAX_SAFE_INTEGER / 2);
 
 /**
  * Normalised distance between the parties' offers: mean over issues of how far
@@ -256,9 +275,22 @@ function fullShareBox(issues: Issue[]): ShareBox {
   return box;
 }
 
+function snapBoundsInward(issue: Issue, rawMin: number, rawMax: number): { min: number; max: number } | null {
+  const clampedLo = Math.max(issue.min, rawMin);
+  const clampedHi = Math.min(issue.max, rawMax);
+  if (clampedLo > clampedHi + EPS) return null;
+  let gMin = snap(issue, clampedLo, "ceil");
+  let gMax = snap(issue, clampedHi, "floor");
+  if (gMin < clampedLo - EPS && gMin < issue.max) gMin = snap(issue, gMin + issue.step, "nearest");
+  if (gMax > clampedHi + EPS && gMax > issue.min) gMax = snap(issue, gMax - issue.step, "nearest");
+  if (gMin < clampedLo - EPS || gMax > clampedHi + EPS || gMin > gMax + EPS) return null;
+  return { min: Math.min(gMin, gMax), max: gMax };
+}
+
 /**
  * Convert per-issue value bounds into grid-snapped claimant-share intervals `[lo, hi]` carrying exact
- * grid-snapped `[minVal, maxVal]` endpoints (H-10) so `nashOnBox` never re-derives bounds via lossy `valueForShare`.
+ * grid-snapped `[minVal, maxVal]` endpoints (H-10, MPC-02) so `nashOnBox` never re-derives bounds via lossy
+ * `valueForShare` and snapped bounds never cross raw limits on ultra-large steps.
  * Returns `null` if any issue contains no on-grid point inside the bounds.
  */
 function shareBoxFromLimits(issues: Issue[], limits: IssueLimits | undefined): ShareBox | null {
@@ -270,13 +302,11 @@ function shareBoxFromLimits(issues: Issue[], limits: IssueLimits | undefined): S
       box[issue.id] = { lo: 0, hi: 1, minVal: issue.min, maxVal: issue.max };
       continue;
     }
-    const gMin = snap(issue, Math.max(issue.min, b.min), "ceil");
-    const gMax = snap(issue, Math.min(issue.max, b.max), "floor");
-    if (gMin > gMax + EPS) return null;
-    const clampedMin = Math.min(gMin, gMax);
-    const sMin = claimantShare(issue, clampedMin);
-    const sMax = claimantShare(issue, gMax);
-    box[issue.id] = { lo: Math.min(sMin, sMax), hi: Math.max(sMin, sMax), minVal: clampedMin, maxVal: gMax };
+    const snapped = snapBoundsInward(issue, b.min, b.max);
+    if (!snapped) return null;
+    const sMin = claimantShare(issue, snapped.min);
+    const sMax = claimantShare(issue, snapped.max);
+    box[issue.id] = { lo: Math.min(sMin, sMax), hi: Math.max(sMin, sMax), minVal: snapped.min, maxVal: snapped.max };
   }
   return box;
 }
@@ -316,14 +346,14 @@ function pkgInOptionalLimits(issues: Issue[], limits: IssueLimits | undefined, p
 }
 
 /**
- * Mandate-clamped crossing settlement (MECH-6).
+ * Mandate-clamped crossing settlement (MECH-6, MPC-01, MPC-02).
  *
  * When two valid offers cross in aggregate utility (`Uc(r) >= Uc(c)` and `Ur(c) >= Ur(r)`), returns their
- * per-issue `midpointPackage` if it already lies inside both mandates. If a multi-issue trade-off places the
- * raw per-issue midpoint outside one party's mandate on an issue, clamps onto the intersection of both mandates
- * and, if clamping dipped one party below its own offer's utility, compensates minimally along the remaining
- * issues inside the joint mandate box (falling back to the symmetric Nash grid solution over `(Uc(c), Ur(r))`
- * on the joint mandate box). Uses only offers, weights, and mandate bounds — never declared walkaways.
+ * per-issue `midpointPackage` if it lies inside both mandates AND gives each party at least its own standing
+ * offer's utility (`MPC-01`). If per-issue half-step rounding or mandate clamping dips a party below its own
+ * standing offer, compensates minimally inside `B_C ∩ B_R` (half-step issues first, then highest `wShort/wOther`),
+ * falling back to the symmetric Nash grid solution over `(Uc(c), Ur(r))` on `B_C ∩ B_R`. Uses only offers,
+ * weights, and mandate bounds — never declared walkaways.
  */
 export function clampedCrossingTerms(
   issues: Issue[],
@@ -333,14 +363,20 @@ export function clampedCrossingTerms(
 ): Package | null {
   const mid = crossingTerms(issues, offers, privates);
   if (mid === null) return null;
-  if (pkgInBounds(issues, mandates.claimant.bounds, mid) && pkgInBounds(issues, mandates.respondent.bounds, mid)) {
-    return mid;
-  }
 
   const wc = privates.claimant.weights;
   const wr = privates.respondent.weights;
   const ucAsk = utility(issues, wc, offers.claimant, "claimant");
   const urAsk = utility(issues, wr, offers.respondent, "respondent");
+
+  if (
+    pkgInBounds(issues, mandates.claimant.bounds, mid) &&
+    pkgInBounds(issues, mandates.respondent.bounds, mid) &&
+    utility(issues, wc, mid, "claimant") >= ucAsk - EPS &&
+    utility(issues, wr, mid, "respondent") >= urAsk - EPS
+  ) {
+    return mid;
+  }
 
   const gridBounds: Record<IssueId, { min: number; max: number }> = {};
   const clamped: Package = {};
@@ -348,28 +384,47 @@ export function clampedCrossingTerms(
     const bc = ownEntry(mandates.claimant.bounds, issue.id);
     const br = ownEntry(mandates.respondent.bounds, issue.id);
     if (!bc || !br) return null;
-    const gMin = snap(issue, Math.max(issue.min, bc.min, br.min), "ceil");
-    const gMax = snap(issue, Math.min(issue.max, bc.max, br.max), "floor");
-    if (gMin > gMax + EPS) return null;
-    gridBounds[issue.id] = { min: gMin, max: gMax };
-    clamped[issue.id] = Math.min(gMax, Math.max(gMin, mid[issue.id]!));
+    const snapped = snapBoundsInward(issue, Math.max(bc.min, br.min), Math.min(bc.max, br.max));
+    if (!snapped) return null;
+    gridBounds[issue.id] = snapped;
+    clamped[issue.id] = Math.min(snapped.max, Math.max(snapped.min, mid[issue.id]!));
   }
 
   let uc = utility(issues, wc, clamped, "claimant");
   let ur = utility(issues, wr, clamped, "respondent");
-  if (uc >= ucAsk - EPS && ur >= urAsk - EPS) return orderLike(issues, clamped);
+  if (
+    uc >= ucAsk - EPS &&
+    ur >= urAsk - EPS &&
+    pkgInBounds(issues, mandates.claimant.bounds, clamped) &&
+    pkgInBounds(issues, mandates.respondent.bounds, clamped)
+  ) {
+    return orderLike(issues, clamped);
+  }
 
-  // Minimal-step compensation toward whichever party fell below its own offer's utility after clamping.
+  // Minimal-step compensation toward whichever party fell below its own offer's utility after midpoint snapping / clamping.
   if ((uc < ucAsk - EPS) !== (ur < urAsk - EPS)) {
     const shortParty: Party = uc < ucAsk - EPS ? "claimant" : "respondent";
     const wShort = shortParty === "claimant" ? wc : wr;
     const wOther = shortParty === "claimant" ? wr : wc;
-    let deficit = (shortParty === "claimant" ? ucAsk - uc : urAsk - ur);
-    let slackOther = (shortParty === "claimant" ? ur - urAsk : uc - ucAsk);
+    let deficit = shortParty === "claimant" ? ucAsk - uc : urAsk - ur;
+    let slackOther = shortParty === "claimant" ? ur - urAsk : uc - ucAsk;
+    const halfStepPriority = (i: Issue): number => {
+      const rawMid = (offers.claimant[i.id]! + offers.respondent[i.id]!) / 2;
+      const idx = gridIndex(i, rawMid);
+      const frac = idx - Math.floor(idx);
+      if (Math.abs(frac - 0.5) >= snapIdxTolerance(i, rawMid, idx)) return 0;
+      const shortPrefersHigher =
+        (shortParty === "claimant" && i.claimantPrefers === "higher") ||
+        (shortParty === "respondent" && i.claimantPrefers === "lower");
+      const roundedAgainstShort = shortPrefersHigher ? clamped[i.id]! < rawMid : clamped[i.id]! > rawMid;
+      return roundedAgainstShort ? 2 : 1;
+    };
     const ratio = (i: Issue) => (wOther[i.id]! <= EPS ? Number.POSITIVE_INFINITY : wShort[i.id]! / wOther[i.id]!);
     const order = [...issues]
       .filter((i) => wShort[i.id]! > EPS)
       .sort((x, y) => {
+        const hp = halfStepPriority(y) - halfStepPriority(x);
+        if (hp !== 0) return hp;
         const d = ratio(y) - ratio(x);
         if (d !== 0 && !Number.isNaN(d)) return d;
         return x.id < y.id ? -1 : x.id > y.id ? 1 : 0;
@@ -398,7 +453,12 @@ export function clampedCrossingTerms(
     }
     uc = utility(issues, wc, adjusted, "claimant");
     ur = utility(issues, wr, adjusted, "respondent");
-    if (uc >= ucAsk - EPS && ur >= urAsk - EPS && pkgInBounds(issues, mandates.claimant.bounds, adjusted) && pkgInBounds(issues, mandates.respondent.bounds, adjusted)) {
+    if (
+      uc >= ucAsk - EPS &&
+      ur >= urAsk - EPS &&
+      pkgInBounds(issues, mandates.claimant.bounds, adjusted) &&
+      pkgInBounds(issues, mandates.respondent.bounds, adjusted)
+    ) {
       return orderLike(issues, adjusted);
     }
   }
@@ -410,9 +470,11 @@ export function clampedCrossingTerms(
     shareBoxFromLimits(issues, mandates.respondent.bounds),
   );
   if (!jointMandateBox) return null;
-  const fallback = nashOnBox(issues, wc, wr, ucAsk, urAsk, 0.5, jointMandateBox);
+  const fallback = nashOnBox(issues, wc, wr, ucAsk, urAsk, 0.5, jointMandateBox, [offers.claimant, offers.respondent]);
   if (
     fallback !== null &&
+    utility(issues, wc, fallback, "claimant") >= ucAsk - EPS &&
+    utility(issues, wr, fallback, "respondent") >= urAsk - EPS &&
     pkgInBounds(issues, mandates.claimant.bounds, fallback) &&
     pkgInBounds(issues, mandates.respondent.bounds, fallback)
   ) {
@@ -421,16 +483,110 @@ export function clampedCrossingTerms(
   return null;
 }
 
+export function effectiveDeterminationLimits(issues: Issue[], mandate: Mandate): IssueLimits {
+  const out: IssueLimits = {};
+  for (const issue of issues) {
+    const b = ownEntry(mandate.determinationBounds, issue.id) ?? ownEntry(mandate.bounds, issue.id);
+    out[issue.id] = b ? { min: b.min, max: b.max } : { min: issue.min, max: issue.max };
+  }
+  return out;
+}
+
+function jointDeterminationBox(issues: Issue[], mandates: Record<Party, Mandate>): ShareBox | null {
+  return intersectShareBoxes(
+    issues,
+    shareBoxFromLimits(issues, effectiveDeterminationLimits(issues, mandates.claimant)),
+    shareBoxFromLimits(issues, effectiveDeterminationLimits(issues, mandates.respondent)),
+  );
+}
+
+/** True iff `D = D_C ∩ D_R` contains at least one on-grid package across all confirmed issues (`N6`). */
+export function hasJointDeterminationZone(issues: Issue[], mandates: Record<Party, Mandate>): boolean {
+  return jointDeterminationBox(issues, mandates) !== null;
+}
+
 /**
- * Offer-independent reference package for binding final-offer determination (MECH-8).
+ * Walkaway-independent reference package for binding final-offer determination (`MPC-03` option c, `RULES_VERSION 1.5.0`).
  *
- * Uses only the round-1 frozen declared inputs (`weights`, `walkaway`, optional `limits`): returns the
- * symmetric (`split = 0.5`) Nash bargaining solution when a zone of agreement exists, or the per-issue
- * midpoint of the declared walkaways when no zone exists. Bargaining concessions in rounds 1..N never move
- * this reference, eliminating the chilling effect of last-offer-midpoint arbitration.
+ * Computes the symmetric (`split = 0.5`) Nash bargaining solution on `D = D_C ∩ D_R` (effective principal-signed
+ * `determinationBounds`, falling back to `bounds`, or `fullShareBox(issues)` when `mandates` is omitted) with
+ * disagreement point at each party's box floor on `D`, using Round-1 declared `weights` only (never `walkaway`
+ * or `limits`). Returns `null` when `D` is empty on any issue (`N6`).
  */
-export function declaredReferenceTerms(issues: Issue[], privates: Record<Party, PrivateInputs>): Package {
-  return nashProposal(issues, privates, 0.5) ?? midpointPackage(issues, privates.claimant.walkaway, privates.respondent.walkaway);
+export function determinationReferenceTerms(
+  issues: Issue[],
+  privates: Record<Party, PrivateInputs>,
+  mandates?: Record<Party, Mandate>,
+): Package | null {
+  const boxD = mandates ? jointDeterminationBox(issues, mandates) : fullShareBox(issues);
+  if (!boxD) return null;
+  const wc = privates.claimant.weights;
+  const wr = privates.respondent.weights;
+  let ucFloor = 0;
+  let urFloor = 0;
+  for (const issue of issues) {
+    const iv = boxD[issue.id]!;
+    ucFloor += wc[issue.id]! * iv.lo;
+    urFloor += wr[issue.id]! * (1 - iv.hi);
+  }
+  const nash = nashOnBox(issues, wc, wr, ucFloor, urFloor, 0.5, boxD);
+  if (nash) return nash;
+  const mid: Package = {};
+  for (const issue of issues) {
+    const iv = boxD[issue.id]!;
+    mid[issue.id] = Math.min(iv.maxVal, Math.max(iv.minVal, snap(issue, (iv.minVal + iv.maxVal) / 2, "nearest")));
+  }
+  return orderLike(issues, mid);
+}
+
+/**
+ * Benchmark comparison helper (`MPC-03` option b): clamps each party's declared `walkaway` and `limits` onto
+ * `D = D_C ∩ D_R` before computing the symmetric Nash solution (or clamped-walkaway midpoint).
+ */
+export function clampedWalkawayReferenceTerms(
+  issues: Issue[],
+  privates: Record<Party, PrivateInputs>,
+  mandates: Record<Party, Mandate>,
+): Package | null {
+  const boxD = jointDeterminationBox(issues, mandates);
+  if (!boxD) return null;
+  const projectPkg = (pkg: Package): Package => {
+    const out: Package = {};
+    for (const issue of issues) {
+      const iv = boxD[issue.id]!;
+      out[issue.id] = Math.min(iv.maxVal, Math.max(iv.minVal, snap(issue, pkg[issue.id]!, "nearest")));
+    }
+    return out;
+  };
+  const clampParty = (p: PrivateInputs): PrivateInputs => {
+    const walkaway = projectPkg(p.walkaway);
+    const limits: IssueLimits = {};
+    for (const issue of issues) {
+      const iv = boxD[issue.id]!;
+      const raw = ownEntry(p.limits, issue.id);
+      const lo = raw ? Math.min(iv.maxVal, Math.max(iv.minVal, raw.min)) : iv.minVal;
+      const hi = raw ? Math.max(lo, Math.min(iv.maxVal, Math.max(iv.minVal, raw.max))) : iv.maxVal;
+      limits[issue.id] = { min: Math.min(lo, walkaway[issue.id]!), max: Math.max(hi, walkaway[issue.id]!) };
+    }
+    return { weights: p.weights, walkaway, limits };
+  };
+  const clampedPrivs = { claimant: clampParty(privates.claimant), respondent: clampParty(privates.respondent) };
+  return nashProposal(issues, clampedPrivs, 0.5) ?? midpointPackage(issues, clampedPrivs.claimant.walkaway, clampedPrivs.respondent.walkaway);
+}
+
+/**
+ * Offer- and walkaway-independent reference package for binding final-offer determination (`MECH-8` / `MPC-03`).
+ * When `mandates` is omitted, evaluates `determinationReferenceTerms` on the full issue grid.
+ */
+export function declaredReferenceTerms(
+  issues: Issue[],
+  privates: Record<Party, PrivateInputs>,
+  mandates?: Record<Party, Mandate>,
+): Package {
+  return (
+    determinationReferenceTerms(issues, privates, mandates) ??
+    midpointPackage(issues, privates.claimant.walkaway, privates.respondent.walkaway)
+  );
 }
 
 /**
@@ -500,7 +656,7 @@ export function nashProposal(issues: Issue[], privates: Record<Party, PrivateInp
   const wr = privates.respondent.weights;
   const rc = utility(issues, wc, privates.claimant.walkaway, "claimant");
   const rr = utility(issues, wr, privates.respondent.walkaway, "respondent");
-  return nashOnBox(issues, wc, wr, rc, rr, split, joint);
+  return nashOnBox(issues, wc, wr, rc, rr, split, joint, [privates.claimant.walkaway, privates.respondent.walkaway]);
 }
 
 /**
@@ -620,7 +776,22 @@ function nashOnBox(
   rr: number,
   split: number,
   box: ShareBox,
+  extraCandidates?: readonly Package[],
 ): Package | null {
+  const primary = nashOnBoxPrimary(issues, wc, wr, rc, rr, split, box);
+  if (primary.pkg !== null) return primary.pkg;
+  return nashFallbackOnBox(issues, wc, wr, rc, rr, split, box, primary.continuousBase, extraCandidates);
+}
+
+function nashOnBoxPrimary(
+  issues: Issue[],
+  wc: Record<string, number>,
+  wr: Record<string, number>,
+  rc: number,
+  rr: number,
+  split: number,
+  box: ShareBox,
+): { pkg: Package | null; continuousBase: Package | null } {
   if (!(split > 0 && split < 1)) throw new Error("split must be in (0, 1)");
 
   const isFixed = (i: Issue) => box[i.id]!.maxVal - box[i.id]!.minVal <= EPS;
@@ -660,7 +831,7 @@ function nashOnBox(
     }
     const uc = utility(issues, wc, single, "claimant");
     const ur = utility(issues, wr, single, "respondent");
-    return feasible(uc, ur) ? orderLike(issues, single) : null;
+    return { pkg: feasible(uc, ur) ? orderLike(issues, single) : null, continuousBase: single };
   }
 
   // Search the continuous frontier of `box` for the best segment position `t in [0, 1]`.
@@ -695,7 +866,7 @@ function nashOnBox(
       if (best === null || n > best.n + EPS) best = { k, t, n };
     }
   }
-  if (best === null) return null;
+  if (best === null) return { pkg: null, continuousBase: null };
 
   const base: Package = {};
   order.forEach((issue, j) => {
@@ -729,10 +900,10 @@ function nashOnBox(
       pkg = { ...base, [pivot.id]: snapped };
     } else {
       const sShare = Math.min(box[pivot.id]!.hi, Math.max(box[pivot.id]!.lo, claimantShare(pivot, snapped)));
-      pkg = nashOnBox(issues, wc, wr, rc, rr, split, {
+      pkg = nashOnBoxPrimary(issues, wc, wr, rc, rr, split, {
         ...box,
         [pivot.id]: { lo: sShare, hi: sShare, minVal: snapped, maxVal: snapped },
-      });
+      }).pkg;
     }
     if (!pkg) continue;
     const uc = utility(issues, wc, pkg, "claimant");
@@ -749,7 +920,255 @@ function nashOnBox(
       chosen = { pkg, n, dist, evenIdx };
     }
   }
-  return chosen === null ? null : orderLike(issues, chosen.pkg);
+
+  // When multiple movable issues share the exact same wc/wr slope as `pivot` (collinear preferences on that group),
+  // also evaluate the proportional simultaneous share across the tied-ratio group so issue-id alphabetical order
+  // never arbitrarily pushes tied-ratio issues to opposite extremes.
+  const sameRatioAsPivot = (issue: Issue): boolean =>
+    (wr[issue.id]! <= EPS && wr[pivot.id]! <= EPS) ||
+    Math.abs(wc[issue.id]! * wr[pivot.id]! - wc[pivot.id]! * wr[issue.id]!) <=
+      EPS * Math.max(1, wc[issue.id]! + wr[issue.id]!, wc[pivot.id]! + wr[pivot.id]!);
+  const tiedGroup = order.filter(sameRatioAsPivot);
+  if (tiedGroup.length > 1) {
+    let aGroup = 0;
+    let ucInGroup = 0;
+    for (let j = 0; j < order.length; j++) {
+      const ij = order[j]!;
+      if (!sameRatioAsPivot(ij)) continue;
+      const delta = box[ij.id]!.hi - box[ij.id]!.lo;
+      const term = wc[ij.id]! * delta;
+      aGroup += term;
+      if (j < best.k) ucInGroup += term;
+      else if (j === best.k) ucInGroup += term * best.t;
+    }
+    const tGroup = aGroup > EPS ? Math.min(1, Math.max(0, ucInGroup / aGroup)) : 0.5;
+    const balanced: Package = { ...base };
+    for (const ij of tiedGroup) {
+      const iv = box[ij.id]!;
+      const targetVal = valueForShare(ij, iv.lo + (iv.hi - iv.lo) * tGroup);
+      balanced[ij.id] = Math.min(iv.maxVal, Math.max(iv.minVal, snap(ij, targetVal, "nearest")));
+    }
+    const ucBal = utility(issues, wc, balanced, "claimant");
+    const urBal = utility(issues, wr, balanced, "respondent");
+    if (feasible(ucBal, urBal)) {
+      const nBal = nash(ucBal, urBal);
+      const groupDispersion = (pkg: Package): number => {
+        let d = 0;
+        for (const ij of tiedGroup) {
+          const iv = box[ij.id]!;
+          const span = iv.hi - iv.lo;
+          if (span <= EPS) continue;
+          d += Math.abs((claimantShare(ij, pkg[ij.id]!) - iv.lo) / span - tGroup);
+        }
+        return d;
+      };
+      if (
+        chosen === null ||
+        nBal > chosen.n + EPS ||
+        (Math.abs(nBal - chosen.n) <= EPS && groupDispersion(balanced) < groupDispersion(chosen.pkg) - EPS)
+      ) {
+        chosen = { pkg: balanced, n: nBal, dist: 0, evenIdx: true };
+      }
+    }
+  }
+
+  return { pkg: chosen === null ? null : orderLike(issues, chosen.pkg), continuousBase: base };
+}
+
+/**
+ * Last-resort discrete search (`MPC-04`, `RULES_VERSION 1.5.0`): invoked ONLY when primary recursive pivot snapping
+ * returns `null`. Evaluates `extraCandidates` (e.g. `W_C`, `W_R` projected onto `box`) plus the `{-1, 0, +1}`
+ * grid-step Cartesian neighbourhood (`<= 3^5 = 243` points) around `continuousBase`, maximizing Nash product with
+ * a strict deterministic tie-break.
+ */
+function nashFallbackOnBox(
+  issues: Issue[],
+  wc: Record<string, number>,
+  wr: Record<string, number>,
+  rc: number,
+  rr: number,
+  split: number,
+  box: ShareBox,
+  continuousBase: Package | null,
+  extraCandidates?: readonly Package[],
+): Package | null {
+  const nash = (uc: number, ur: number) => Math.max(0, uc - rc) ** split * Math.max(0, ur - rr) ** (1 - split);
+  const feasible = (uc: number, ur: number) => uc >= rc - EPS && ur >= rr - EPS;
+
+  const candidates: Package[] = [];
+  for (const extra of extraCandidates ?? []) {
+    const proj: Package = {};
+    const upgraded: Package = {};
+    for (const issue of issues) {
+      const iv = box[issue.id]!;
+      const pVal = Math.min(iv.maxVal, Math.max(iv.minVal, snap(issue, extra[issue.id]!, "nearest")));
+      proj[issue.id] = pVal;
+      if (wr[issue.id]! <= EPS && wc[issue.id]! > EPS) {
+        upgraded[issue.id] = issue.claimantPrefers === "higher" ? iv.maxVal : iv.minVal;
+      } else if (wc[issue.id]! <= EPS && wr[issue.id]! > EPS) {
+        upgraded[issue.id] = issue.claimantPrefers === "higher" ? iv.minVal : iv.maxVal;
+      } else {
+        upgraded[issue.id] = pVal;
+      }
+    }
+    candidates.push(proj, upgraded);
+  }
+
+  if (continuousBase !== null) {
+    const perIssueValues: number[][] = issues.map((issue) => {
+      const iv = box[issue.id]!;
+      const center = Math.min(iv.maxVal, Math.max(iv.minVal, snap(issue, continuousBase[issue.id]!, "nearest")));
+      const vals: number[] = [];
+      for (const delta of [-1, 0, 1]) {
+        const s = snap(issue, center + delta * issue.step, "nearest");
+        if (s >= iv.minVal - EPS && s <= iv.maxVal + EPS && !vals.some((x) => Math.abs(x - s) <= EPS)) {
+          vals.push(s);
+        }
+      }
+      return vals.length > 0 ? vals : [iv.minVal];
+    });
+
+    const idx = perIssueValues.map(() => 0);
+    outer: for (;;) {
+      const pkg: Package = {};
+      for (let j = 0; j < issues.length; j++) {
+        pkg[issues[j]!.id] = perIssueValues[j]![idx[j]!]!;
+      }
+      candidates.push(pkg);
+      for (let j = 0; ; j++) {
+        if (j === issues.length) break outer;
+        idx[j]! += 1;
+        if (idx[j]! < perIssueValues[j]!.length) break;
+        idx[j] = 0;
+      }
+    }
+
+    // Pairwise ±3-step perturbations around snapped `continuousBase` (<= C(5,2) * 49 = 490 seeds), allowing
+    // coarse-vs-fine step trade-offs before the greedy repair pass below.
+    const baseSnapped: Package = {};
+    for (const issue of issues) {
+      const iv = box[issue.id]!;
+      baseSnapped[issue.id] = Math.min(iv.maxVal, Math.max(iv.minVal, snap(issue, continuousBase[issue.id]!, "nearest")));
+    }
+    const stepCandidates = (issue: Issue): number[] => {
+      const iv = box[issue.id]!;
+      const c = baseSnapped[issue.id]!;
+      const out: number[] = [];
+      for (const d of [-3, -2, -1, 1, 2, 3]) {
+        const s = snap(issue, c + d * issue.step, "nearest");
+        if (s >= iv.minVal - EPS && s <= iv.maxVal + EPS && !out.some((x) => Math.abs(x - s) <= EPS)) out.push(s);
+      }
+      return out;
+    };
+    const perIssueWide = issues.map(stepCandidates);
+    for (let aIdx = 0; aIdx < issues.length; aIdx++) {
+      for (const va of perIssueWide[aIdx]!) {
+        candidates.push({ ...baseSnapped, [issues[aIdx]!.id]: va });
+        for (let bIdx = aIdx + 1; bIdx < issues.length; bIdx++) {
+          for (const vb of perIssueWide[bIdx]!) {
+            candidates.push({ ...baseSnapped, [issues[aIdx]!.id]: va, [issues[bIdx]!.id]: vb });
+          }
+        }
+      }
+    }
+  }
+
+  // Deterministic greedy step repair inside `box` for any candidate where one party has slack and the other is short.
+  const seedCount = candidates.length;
+  for (let idx = 0; idx < seedCount; idx++) {
+    const start = candidates[idx]!;
+    const uc0 = utility(issues, wc, start, "claimant");
+    const ur0 = utility(issues, wr, start, "respondent");
+    if ((uc0 < rc - EPS) === (ur0 < rr - EPS)) continue;
+    const shortParty: Party = uc0 < rc - EPS ? "claimant" : "respondent";
+    const wShort = shortParty === "claimant" ? wc : wr;
+    const wOther = shortParty === "claimant" ? wr : wc;
+    let deficit = shortParty === "claimant" ? rc - uc0 : rr - ur0;
+    let slackOther = shortParty === "claimant" ? ur0 - rr : uc0 - rc;
+    const ratio = (i: Issue) => (wOther[i.id]! <= EPS ? Number.POSITIVE_INFINITY : wShort[i.id]! / wOther[i.id]!);
+    const repairOrder = [...issues]
+      .filter((i) => wShort[i.id]! > EPS)
+      .sort((x, y) => {
+        const d = ratio(y) - ratio(x);
+        if (d !== 0 && !Number.isNaN(d)) return d;
+        return x.id < y.id ? -1 : x.id > y.id ? 1 : 0;
+      });
+    const repaired: Package = { ...start };
+    for (const issue of repairOrder) {
+      if (deficit <= EPS) break;
+      const iv = box[issue.id]!;
+      const shortPrefersHigher =
+        (shortParty === "claimant" && issue.claimantPrefers === "higher") ||
+        (shortParty === "respondent" && issue.claimantPrefers === "lower");
+      const cur = repaired[issue.id]!;
+      const availSteps = Math.round((shortPrefersHigher ? iv.maxVal - cur : cur - iv.minVal) / issue.step);
+      if (availSteps <= 0) continue;
+      const gainPerStep = (wShort[issue.id]! * issue.step) / range(issue);
+      const costPerStep = (wOther[issue.id]! * issue.step) / range(issue);
+      const maxAffordableSteps = costPerStep <= EPS ? availSteps : Math.floor((slackOther + EPS) / costPerStep);
+      if (maxAffordableSteps <= 0) continue;
+      const neededSteps = Math.ceil((deficit - EPS) / gainPerStep);
+      const steps = Math.min(availSteps, maxAffordableSteps, Math.max(0, neededSteps));
+      if (steps <= 0) continue;
+      repaired[issue.id] = snap(issue, cur + (shortPrefersHigher ? 1 : -1) * steps * issue.step, "nearest");
+      deficit -= steps * gainPerStep;
+      slackOther -= steps * costPerStep;
+    }
+    candidates.push(repaired);
+  }
+
+  const normDist = (pkg: Package): number => {
+    if (!continuousBase) return 0;
+    let total = 0;
+    for (const issue of issues) total += Math.abs(pkg[issue.id]! - continuousBase[issue.id]!) / range(issue);
+    return total;
+  };
+
+  const lexBetter = (a: Package, b: Package): boolean => {
+    for (const issue of issues) {
+      const va = a[issue.id]!;
+      const vb = b[issue.id]!;
+      if (Math.abs(va - vb) <= EPS) continue;
+      const evenA = Math.abs(Math.round(gridIndex(issue, va))) % 2 === 0;
+      const evenB = Math.abs(Math.round(gridIndex(issue, vb))) % 2 === 0;
+      if (evenA !== evenB) return evenA;
+      return va < vb;
+    }
+    return false;
+  };
+
+  let best: { pkg: Package; n: number; uSum: number; dist: number } | null = null;
+  for (const pkg of candidates) {
+    const uc = utility(issues, wc, pkg, "claimant");
+    const ur = utility(issues, wr, pkg, "respondent");
+    if (!feasible(uc, ur)) continue;
+    const n = nash(uc, ur);
+    const uSum = uc + ur;
+    const dist = normDist(pkg);
+    if (best === null) {
+      best = { pkg, n, uSum, dist };
+      continue;
+    }
+    if (n > best.n + EPS) {
+      best = { pkg, n, uSum, dist };
+      continue;
+    }
+    if (Math.abs(n - best.n) > EPS) continue;
+    if (uSum > best.uSum + EPS) {
+      best = { pkg, n, uSum, dist };
+      continue;
+    }
+    if (Math.abs(uSum - best.uSum) > EPS) continue;
+    if (dist < best.dist - EPS) {
+      best = { pkg, n, uSum, dist };
+      continue;
+    }
+    if (Math.abs(dist - best.dist) > EPS) continue;
+    if (lexBetter(pkg, best.pkg)) {
+      best = { pkg, n, uSum, dist };
+    }
+  }
+  return best === null ? null : orderLike(issues, best.pkg);
 }
 
 /** Coarse, opt-in disclosure of the final gap. */

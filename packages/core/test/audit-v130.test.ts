@@ -108,7 +108,6 @@ describe("v1.3.0 core audit regressions", () => {
       );
     }
     assert.equal(h.state.status, "DETERMINATION");
-    h.send({ type: "SET_DETERMINATION_REFERENCE", actor: "system", terms: ref });
     assert.ok(isOnGrid(LARGE_INT_GRID, h.state.determination!.reference!.usdcUnits!));
     h.send({ type: "SUBMIT_FINAL_OFFER", actor: "claimant", offer: { usdcUnits: 1_960_000 } });
     h.send({ type: "SUBMIT_FINAL_OFFER", actor: "respondent", offer: { usdcUnits: 1_470_000 } });
@@ -145,6 +144,7 @@ describe("v1.3.0 core audit regressions", () => {
       claimantBounds: { refundUsd: { min: 400, max: 1000 } },
       claimantDeterminationBounds: { refundUsd: { min: 600, max: 1000 } },
       respondentBounds: { refundUsd: { min: 0, max: 500 } },
+      respondentDeterminationBounds: { refundUsd: { min: 0, max: 600 } },
       determination: { claimant: true, respondent: true },
     }).toBargaining();
 
